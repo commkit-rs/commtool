@@ -2,9 +2,9 @@
 use crate::{
     Result,
     config::{Kind, Layer, bytes, can_id},
+    diag::Exchange,
     io::Packet,
     trace::Trace,
-    uds::Exchange,
 };
 use commkit::{Instant, Transport, TxStatus, TxToken};
 use commkit_link_can::CanId;
@@ -250,7 +250,14 @@ impl Channel {
         }
         self.tx_frames.clear();
         if self.virtual_bus {
-            self.responses.extend(virtual_replies(&data, trace.now()))
+            let now = trace.now();
+            if self.diag.as_ref().is_some_and(|d| d.kind == Kind::Kwp) {
+                if let Some(reply) = kwp_reply(&data) {
+                    self.responses.push_back((now + 5000, reply));
+                }
+            } else {
+                self.responses.extend(virtual_replies(&data, now))
+            }
         }
     }
     fn receive(
@@ -320,7 +327,7 @@ impl Channel {
             self.timer = Some(now + u64::from(d.interval) * 1000);
             *next_request += 1;
             let data = bytes(&d.message).expect("validated timer");
-            if let Err(e) = Exchange::new(*next_request, data.clone(), false, true)
+            if let Err(e) = Exchange::new(d.kind, *next_request, data.clone(), false, true)
                 .and_then(|ex| self.start(data, Some(ex)))
             {
                 trace.error(&self.layer.id, &e)
@@ -489,6 +496,23 @@ impl Channel {
             }
         }
     }
+}
+
+// Only virtual ISO-TP channels use this small KWP2000 test ECU.
+fn kwp_reply(data: &[u8]) -> Option<Vec<u8>> {
+    Some(match data {
+        [0x3e, 2] => return None,
+        [0x3e] | [0x3e, 1] => vec![0x7e],
+        [0x10, mode] => vec![0x50, *mode],
+        [0x20] => vec![0x60],
+        [0x1a, ..] => b"\x5aCOMMKit".to_vec(),
+        [0x21, id, ..] => vec![0x61, *id, 0x42],
+        [0x22, 0x69, 0x6a, ..] => vec![0x62, 0x69, 0x6a, 0x42],
+        [sid @ 0x31..=0x33, id, ..] => vec![sid + 0x40, *id, 0],
+        [0x80, id, ..] => vec![0x7f, 0x80, *id, 0x11],
+        [sid, ..] => vec![0x7f, *sid, 0x31],
+        [] => return None,
+    })
 }
 
 // Deterministic software ECU. Only virtual devices construct this peer.

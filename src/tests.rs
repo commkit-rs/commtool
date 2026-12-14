@@ -1,8 +1,8 @@
 use crate::{
-    config::{Layer, Workspace, bytes, can_id},
+    config::{Kind, Layer, Workspace, bytes, can_id},
+    diag::{self, Exchange},
     engine::{Client, Engine},
     mcp,
-    uds::{self, Exchange},
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -376,7 +376,7 @@ fn cobs_split_and_multiple_frames() {
 }
 #[test]
 fn diagnostic_deadlines_ignore_unrelated_messages() {
-    let mut ex = Exchange::new(42, vec![0x22, 0x69, 0x6a], true, false).unwrap();
+    let mut ex = Exchange::new(Kind::Uds, 42, vec![0x22, 0x69, 0x6a], true, false).unwrap();
     ex.transmitted(10, &Layer::default());
     assert_eq!(ex.expired(150010), Some("no_response"));
     assert_eq!(ex.accept(&[0x62, 0x69, 0x69, 0]), None);
@@ -444,21 +444,85 @@ fn timer_waits_for_outstanding_request() {
 }
 #[test]
 fn all_service_defaults_validate_and_bad_fields_fail() {
-    let list = uds::catalog();
-    assert_eq!(list.as_array().unwrap().len(), 25);
-    for s in list.as_array().unwrap() {
-        let fields = s.as_array().unwrap()[2..]
-            .iter()
-            .map(|s| s.as_str().unwrap().split(':').nth(1).unwrap())
-            .collect::<Vec<_>>();
-        uds::encode(s[0].as_str().unwrap(), &json!(fields)).unwrap();
+    for (protocol, count) in [(Kind::Uds, 25), (Kind::Kwp, 32)] {
+        let list = diag::catalog(protocol);
+        assert_eq!(list.as_array().unwrap().len(), count);
+        for s in list.as_array().unwrap() {
+            let fields = s.as_array().unwrap()[2..]
+                .iter()
+                .map(|s| s.as_str().unwrap().split(':').nth(1).unwrap())
+                .collect::<Vec<_>>();
+            diag::encode(protocol, s[0].as_str().unwrap(), &json!(fields)).unwrap();
+        }
     }
-    assert!(uds::encode("22", &json!(["11"])).is_err());
-    assert!(uds::encode("34", &json!(["00", "14", "00", "01"])).is_err());
+    assert!(diag::encode(Kind::Kwp, "21", &json!(["01", "", "03"])).is_err());
+    assert!(diag::encode(Kind::Kwp, "21", &json!(["01", "0101", ""])).is_err());
+    assert!(diag::encode(Kind::Uds, "22", &json!(["11"])).is_err());
+    assert!(diag::encode(Kind::Uds, "34", &json!(["00", "14", "00", "01"])).is_err());
     assert!(bytes("AB Z").is_err());
     assert!(can_id("20000000").is_err());
     assert!(can_id("000007FF").unwrap().is_extended());
     assert!(!can_id("7ff").unwrap().is_extended())
+}
+#[test]
+fn kwp_is_an_iso_tp_alternative_with_its_own_replies() {
+    let mut e = bench();
+    let mut ws = e.ws.clone();
+    ws.nodes[7].kind = Kind::Kwp;
+    assert!(ws.validate().is_err());
+    ws.nodes[7].parent = "t".into();
+    assert!(ws.validate().is_err());
+    let mut ws = e.ws.clone();
+    ws.nodes[2].kind = Kind::Kwp;
+    let saved = json!(ws);
+    assert_eq!(saved["nodes"][2]["type"], "KWP2000");
+    e.call("workspace_apply", json!({"workspace":saved}))
+        .unwrap();
+    assert_eq!(json!(e.ws), saved);
+    assert!(
+        e.call(
+            "send",
+            json!({"layer":"d","service":"19","fields":["02","FF"]})
+        )
+        .is_err()
+    );
+    for (args, expected, status) in [
+        (
+            json!({"layer":"d","service":"21","fields":["01","",""]}),
+            "61 01 42",
+            "positive",
+        ),
+        (
+            json!({"layer":"d","service":"10","fields":["81"]}),
+            "50 81",
+            "positive",
+        ),
+        (json!({"layer":"d","data":"3E"}), "7E", "positive"),
+        (
+            json!({"layer":"d","service":"80","fields":["A1",""]}),
+            "7F 80 A1 11",
+            "negative",
+        ),
+    ] {
+        let sent = e.call("send", args).unwrap();
+        pump(&mut e, 30);
+        let result = e
+            .call(
+                "request_result",
+                json!({"layer":"d","request":sent["request"]}),
+            )
+            .unwrap();
+        assert_eq!(result["data"], expected);
+        assert_eq!(result["status"], status);
+    }
+    let mut ex = Exchange::new(Kind::Kwp, 1, vec![0x3e, 2], false, true).unwrap();
+    ex.transmitted(1, &Layer::default());
+    assert_eq!(ex.expired(150001), Some("suppressed"));
+    let mut ex = Exchange::new(Kind::Kwp, 2, vec![0x80, 0x44], true, false).unwrap();
+    ex.transmitted(1, &Layer::default());
+    assert_eq!(ex.accept(&[0x7f, 0x80, 0x41, 0x31]), None);
+    assert_eq!(ex.accept(&[0x7f, 0x80, 0x44, 0x78]), Some("pending"));
+    assert_eq!(ex.accept(&[0xc0, 0x44]), Some("positive"));
 }
 #[test]
 fn mcp_shares_session_and_isolates_gui_actions() {
@@ -486,6 +550,18 @@ fn mcp_shares_session_and_isolates_gui_actions() {
         req("tools/call", json!({"name":"load"}))["error"]["code"],
         -32602
     );
+    let encoded = req(
+        "tools/call",
+        json!({"name":"encode","arguments":{"protocol":"KWP2000","service":"21","fields":["7A","",""]}}),
+    );
+    assert_eq!(encoded["result"]["isError"], false);
+    assert!(
+        encoded["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("21 7A")
+    );
+    assert!(c.call("services", json!({"protocol":"unknown"})).is_err());
     for method in ["device_disconnect", "device_connect"] {
         let reply = req(
             "tools/call",

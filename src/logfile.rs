@@ -206,6 +206,7 @@ pub mod tests {
         trace.record("d", "RX", &[0x50, 1], &[], "positive", Some(11));
         let mut data = vec![];
         let mut workspace = Workspace::demo();
+        workspace.nodes[2].kind = Kind::Kwp;
         workspace
             .device_names
             .insert("virtual-board:1".into(), "Bench module".into());

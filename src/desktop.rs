@@ -128,6 +128,7 @@ fn configuration_file_roundtrip() {
             .as_nanos()
     ));
     let mut ws = json!(crate::config::Workspace::demo());
+    ws["nodes"][2]["type"] = json!("KWP2000");
     save_workspace(&path, &ws).unwrap();
     ws["nodes"][0]["rate"] = json!(250000);
     ws["device_names"] = json!({"virtual-board:1":"Bench module"});
@@ -316,7 +317,7 @@ pub fn run(client: Client) -> Result<()> {
         const payload=box.querySelector('.detail .payload').textContent;
         if(!payload.includes('22 · ReadDataByIdentifier') || !payload.includes('31 · RequestOutOfRange'))
             throw Error('Expanded negative response missing service or NRC');
-        if(udsName({data:'7F 22 F1'})!=='NRC F1 · Unknown') throw Error('Unknown NRC lost its code');
+        if(diagnosticName({data:'7F 22 F1'})!=='NRC F1 · Unknown') throw Error('Unknown NRC lost its code');
         if(retained<500000){
             await commit(w=>Object.assign(w.nodes.find(n=>n.id==='d'),{
                 message:'3E 80',interval:50,no_response_timeout_ms:650
@@ -331,6 +332,27 @@ pub fn run(client: Client) -> Result<()> {
             await timer(false);
             await wait(()=>!channel(selected()).busy && channel(selected()).last?.status==='positive');
             await wait(()=>box.querySelector('tr[data-row]:last-child .data')?.textContent.startsWith('62 69 6A'));
+            await commit(w=>w.nodes.find(n=>n.id==='m').passive=false,'m');
+            await action('diagnostic');
+            const protocol=el('protocol');
+            if(protocol.value!=='UDS'||protocol.options[1].value!=='KWP2000') throw Error('Diagnostic choices');
+            protocol.value='KWP2000';
+            protocol.dispatchEvent(new Event('change',{bubbles:true}));
+            await apply();
+            if(selected().type!=='KWP2000'||selected().name!=='KWP2000'||el('service').value!=='raw')
+                throw Error('KWP2000 layer defaults');
+            if(validParent(selected(),node('c'))) throw Error('KWP2000 allowed on COBS');
+            el('service').value='21';
+            el('service').dispatchEvent(new Event('change',{bubbles:true}));
+            await wait(()=>el('preview').textContent==='21 01');
+            await send(false);
+            await wait(()=>box.querySelector('tr[data-row]:last-child .data')?.textContent==='61 01 42');
+            if(box.querySelector('tr[data-row]:last-child .label').textContent!=='ReadDataByLocalIdentifier')
+                throw Error('KWP2000 response label');
+            if(diagnosticName({data:'7F 80 44 23'})!=='NRC 23 · RoutineNotComplete')
+                throw Error('KWP2000 extended NRC');
+            if(diagnosticName({data:'31 01',dir:'TX'},node('d'))!=='RoutineControl')
+                throw Error('KWP2000 changed UDS decoding');
             await addInterface();
             const serial=devices.filter(d=>d.id.startsWith('uart:') && d.id!=='uart:');
             report({serialPorts:serial.length});

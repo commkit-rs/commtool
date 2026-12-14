@@ -15,6 +15,13 @@ pub enum Kind {
     Cobs,
     #[serde(rename = "UDS")]
     Uds,
+    #[serde(rename = "KWP2000")]
+    Kwp,
+}
+impl Kind {
+    pub fn diagnostic(self) -> bool {
+        matches!(self, Self::Uds | Self::Kwp)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,8 +193,8 @@ impl Workspace {
                     !seen.insert(c)
                         || match c {
                             Column::Layer => !mixed,
-                            Column::Id => !mixed && !matches!(kind, Some(Can | Uds)),
-                            Column::Service => kind != Some(Uds),
+                            Column::Id => !mixed && !matches!(kind, Some(Can | Uds | Kwp)),
+                            Column::Service => !kind.is_some_and(Kind::diagnostic),
                             _ => false,
                         }
                 })
@@ -283,18 +290,21 @@ impl Workspace {
                         return Err("Use one COBS decoder per UART".into());
                     }
                 }
-                Uds => {
+                Uds | Kwp => {
+                    if l.kind == Kwp && self.get(&l.parent)?.kind != Iso {
+                        return Err("KWP2000 requires ISO-TP".into());
+                    }
                     if !matches!(self.get(&l.parent)?.kind, Iso | Cobs)
                         || self.children(&l.parent).count() > 1
                     {
-                        return Err("Use one UDS client per transport".into());
+                        return Err("Use one diagnostic client per transport".into());
                     }
                     if [l.interval, l.no_response_timeout_ms, l.timeout_ms]
                         .iter()
                         .any(|v| !(1..=3600000).contains(v))
                         || bytes(&l.message)?.is_empty()
                     {
-                        return Err("Check UDS timers and tester present bytes".into());
+                        return Err("Check diagnostic timers and tester present bytes".into());
                     }
                 }
             }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::uds::Exchange;
+use crate::diag::Exchange;
 use commkit::DataLink;
 use commkit_link_can::{
     CanBusConfig, CanDataLink, CanErrorCounters, CanFilter, CanFilterBackend, CanFilterError,
@@ -94,7 +94,7 @@ fn bench() -> (Bus, Rc<RefCell<Driver>>, Trace) {
 }
 fn request(bus: &mut Bus) {
     let pdu = vec![0x3e, 0];
-    let exchange = Exchange::new(12, pdu.clone(), false, false).unwrap();
+    let exchange = Exchange::new(crate::config::Kind::Uds, 12, pdu.clone(), false, false).unwrap();
     bus.channels[0].start(pdu, Some(exchange)).unwrap();
 }
 #[test]

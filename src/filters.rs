@@ -119,7 +119,7 @@ impl Bank {
     pub fn view(&self, ws: &Workspace, online: bool) -> Value {
         let entries=self.manager.subscriptions().map(|(h,store)|{
  let id=&self.owners.iter().find(|(_,handle)|*handle==h).unwrap().0;
- let delegates=ws.children(id).filter(|n|n.kind==crate::config::Kind::Uds).map(|n|&n.id).collect::<Vec<_>>();
+ let delegates=ws.children(id).filter(|n|n.kind.diagnostic()).map(|n|&n.id).collect::<Vec<_>>();
  json!({"layer":id,"inherited_by":delegates,"filters":store.filters().iter().map(describe).collect::<Vec<_>>()})
  }).collect::<Vec<_>>();
         json!({"applied":online,"store_capacity":STORES,"filter_capacity":ENTRIES,"stores":entries,"combined":self.manager.backend().active.iter().map(describe).collect::<Vec<_>>()})

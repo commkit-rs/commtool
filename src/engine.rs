@@ -3,8 +3,8 @@ use crate::{
     bus::Bus,
     channel::Channel,
     config::{Kind, Workspace, bytes, hex},
+    diag::{self, Exchange},
     trace::Trace,
-    uds::{self, Exchange},
 };
 use serde_json::{Value, json};
 use std::{
@@ -157,11 +157,11 @@ impl Engine {
         }
         let kind = self.ws.get(id)?.kind;
         let typed = args.get("service").is_some();
-        if typed && kind != Kind::Uds {
-            return Err("Service fields require a UDS layer".into());
+        if typed && !kind.diagnostic() {
+            return Err("Service fields require a diagnostic layer".into());
         }
         let data = if typed {
-            uds::encode(string(args, "service")?, &args["fields"])?
+            diag::encode(kind, string(args, "service")?, &args["fields"])?
         } else {
             bytes(string(args, "data")?)?
         };
@@ -172,10 +172,11 @@ impl Engine {
             let p = b.raw_packet(args["can_id"].as_str().unwrap_or(""), data)?;
             b.queue(p)?
         } else {
-            let exchange = if kind == Kind::Uds {
+            let exchange = if kind.diagnostic() {
                 self.next_request += 1;
                 request = Some(self.next_request);
                 Some(Exchange::new(
+                    kind,
                     self.next_request,
                     data.clone(),
                     typed,
@@ -256,8 +257,8 @@ impl Engine {
             "tester_present" => {
                 let enabled = a["enabled"].as_bool().ok_or("Expected enabled flag")?;
                 let l = self.ws.get(id)?;
-                if l.kind != Kind::Uds {
-                    return Err("Select a UDS client".into());
+                if !l.kind.diagnostic() {
+                    return Err("Select a diagnostic client".into());
                 }
                 if enabled {
                     self.ws.active(id)?;
@@ -347,11 +348,11 @@ impl Client {
     pub fn call(&self, method: &str, args: Value) -> Result<Value> {
         match method {
             "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
-            "services" => return Ok(uds::catalog()),
+            "services" => return Ok(diag::catalog(diag::protocol(&args)?)),
             "encode" => {
-                return Ok(
-                    json!({"data":hex(&uds::encode(string(&args,"service")?,&args["fields"])?) }),
-                );
+                let kind = diag::protocol(&args)?;
+                let data = diag::encode(kind, string(&args, "service")?, &args["fields"])?;
+                return Ok(json!({"data": hex(&data)}));
             }
             _ => {}
         }

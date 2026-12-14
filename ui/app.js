@@ -27,8 +27,9 @@ const field = (name, id, v, cls = '', extra = '') =>
 const opt = (key, label, current) =>
   '<option value="' + esc(key) + '" ' + (key === current ? 'selected' : '') + '>' + esc(label) + '</option>';
 const num = 'type="number" min="1" max="3600000" step="1"';
-let sidList = [],
-  ws = { name: '', nodes: [], logs: [] },
+const catalogs = {};
+const isDiagnostic = (n) => n?.type === 'UDS' || n?.type === 'KWP2000';
+let ws = { name: '', nodes: [], logs: [] },
   live = [],
   revision = -1,
   dirty = false;
@@ -54,7 +55,7 @@ window.reply = ({ id, error, value }) => {
   requests.delete(id);
   if (entry) error ? entry.reject(new Error(error)) : entry.resolve(value);
 };
-const find = (sid) => sidList.find((a) => a[0] === sid);
+const find = (sid, source = selected()) => catalogs[source.type]?.find((a) => a[0] === sid);
 const clean = (s) => String(s).toUpperCase().replace(/\s/g, '');
 function asHex(s, empty = false) {
   const h = clean(s);
@@ -101,8 +102,8 @@ function badge(n) {
 }
 const validParent = (n, p) =>
   !!p &&
-  (n.type === 'UDS'
-    ? ['COBS', 'ISO-TP'].includes(p.type)
+  (isDiagnostic(n)
+    ? p.type === 'ISO-TP' || (n.type === 'UDS' && p.type === 'COBS')
     : n.type === 'ISO-TP'
       ? p.type === 'CAN' && (!n.fd || p.fd)
       : n.type === 'COBS'
@@ -370,7 +371,7 @@ function tree() {
     const kids = ws.nodes.filter((a) => a.parent === n.id);
     const glyph = n.sources
       ? 'logger'
-      : n.type === 'UDS'
+      : isDiagnostic(n)
         ? 'diagnostics'
         : n.parent
           ? 'transport'
@@ -448,7 +449,12 @@ function tree() {
       transport ? 'Add transport · ' + childKind(n.type) : 'Add transport',
       transport,
     ) +
-    addButton('diagnostic', 'diagnostics', 'Add diagnostic · UDS', diagnostic) +
+    addButton(
+      'diagnostic',
+      'diagnostics',
+      n.type === 'ISO-TP' ? 'Add diagnostic · UDS or KWP2000' : 'Add diagnostic · UDS',
+      diagnostic,
+    ) +
     '</div>' +
     [...groups].map(deviceRow).join('') +
     '<div class="section sidehead tools"><span>Log windows</span>' +
@@ -490,12 +496,13 @@ function heading() {
       (n.type === 'UART' ? n.rate + ' 8N1' : (n.fd ? 'FD · ' : '') + n.rate / 1000 + ' kbit/s')
     : n.type === 'ISO-TP'
       ? p.name + ' · ' + (n.fd ? 'CAN FD' : 'Classic CAN') + ' · ' + n.tx + ' ↔ ' + n.rx
-      : n.type === 'UDS'
+      : isDiagnostic(n)
         ? node(p.parent).name +
           ' / ' +
           p.name +
           (p.type === 'ISO-TP' ? (p.fd ? ' · CAN FD' : ' · Classic CAN') : '') +
-          ' / UDS'
+          ' / ' +
+          n.type
         : p.name + ' / COBS';
   const inherited = passive(p);
   const mode = n.device?.startsWith('j2534:')
@@ -549,7 +556,7 @@ const nrcNames = {
   0x37: 'RequiredTimeDelayNotExpired',
   0x38: 'SecureDataTransmissionRequired',
   0x39: 'SecureDataTransmissionNotAllowed',
-  0x3A: 'SecureDataVerificationFailed',
+  0x3a: 'SecureDataVerificationFailed',
   0x50: 'CertificateVerificationFailedInvalidTimePeriod',
   0x51: 'CertificateVerificationFailedInvalidSignature',
   0x52: 'CertificateVerificationFailedInvalidChainOfTrust',
@@ -560,17 +567,17 @@ const nrcNames = {
   0x57: 'CertificateVerificationFailedInvalidCertificate',
   0x58: 'OwnershipVerificationFailed',
   0x59: 'ChallengeCalculationFailed',
-  0x5A: 'SettingAccessRightsFailed',
-  0x5B: 'SessionKeyCreationDerivationFailed',
-  0x5C: 'ConfigurationDataUsageFailed',
-  0x5D: 'DeauthenticationFailed',
+  0x5a: 'SettingAccessRightsFailed',
+  0x5b: 'SessionKeyCreationDerivationFailed',
+  0x5c: 'ConfigurationDataUsageFailed',
+  0x5d: 'DeauthenticationFailed',
   0x70: 'UploadDownloadNotAccepted',
   0x71: 'TransferDataSuspended',
   0x72: 'GeneralProgrammingFailure',
   0x73: 'WrongBlockSequenceCounter',
   0x78: 'RequestCorrectlyReceivedResponsePending',
-  0x7E: 'SubFunctionNotSupportedInActiveSession',
-  0x7F: 'ServiceNotSupportedInActiveSession',
+  0x7e: 'SubFunctionNotSupportedInActiveSession',
+  0x7f: 'ServiceNotSupportedInActiveSession',
   0x81: 'RPMTooHigh',
   0x82: 'RPMTooLow',
   0x83: 'EngineIsRunning',
@@ -580,39 +587,77 @@ const nrcNames = {
   0x87: 'TemperatureTooLow',
   0x88: 'VehicleSpeedTooHigh',
   0x89: 'VehicleSpeedTooLow',
-  0x8A: 'ThrottlePedalTooHigh',
-  0x8B: 'ThrottlePedalTooLow',
-  0x8C: 'TransmissionRangeNotInNeutral',
-  0x8D: 'TransmissionRangeNotInGear',
-  0x8F: 'BrakeSwitchNotClosed',
+  0x8a: 'ThrottlePedalTooHigh',
+  0x8b: 'ThrottlePedalTooLow',
+  0x8c: 'TransmissionRangeNotInNeutral',
+  0x8d: 'TransmissionRangeNotInGear',
+  0x8f: 'BrakeSwitchNotClosed',
   0x90: 'ShifterLeverNotInPark',
   0x91: 'TorqueConverterClutchLocked',
   0x92: 'VoltageTooHigh',
   0x93: 'VoltageTooLow',
   0x94: 'ResourceTemporarilyNotAvailable',
 };
-function negativeResponse(data) {
+const kwpNrcNames = {
+  0x10: 'GeneralReject',
+  0x11: 'ServiceNotSupported',
+  0x12: 'SubFunctionNotSupportedInvalidFormat',
+  0x21: 'BusyRepeatRequest',
+  0x22: 'ConditionsNotCorrectOrRequestSequenceError',
+  0x23: 'RoutineNotComplete',
+  0x31: 'RequestOutOfRange',
+  0x33: 'SecurityAccessDenied',
+  0x35: 'InvalidKey',
+  0x36: 'ExceedNumberOfAttempts',
+  0x37: 'RequiredTimeDelayNotExpired',
+  0x40: 'DownloadNotAccepted',
+  0x41: 'ImproperDownloadType',
+  0x42: 'CannotDownloadToSpecifiedAddress',
+  0x43: 'CannotDownloadNumberOfBytesRequested',
+  0x50: 'UploadNotAccepted',
+  0x51: 'ImproperUploadType',
+  0x52: 'CannotUploadFromSpecifiedAddress',
+  0x53: 'CannotUploadNumberOfBytesRequested',
+  0x71: 'TransferSuspended',
+  0x72: 'TransferAborted',
+  0x74: 'IllegalAddressInBlockTransfer',
+  0x75: 'IllegalByteCountInBlockTransfer',
+  0x76: 'IllegalBlockTransferType',
+  0x77: 'BlockTransferDataChecksumError',
+  0x78: 'RequestCorrectlyReceivedResponsePending',
+  0x79: 'IncorrectByteCountDuringBlockTransfer',
+};
+function negativeResponse(data, source) {
   if (!data.startsWith('7F ') || data.length < 8) return null;
-  const code = data.slice(6, 8);
-  return { sid: data.slice(3, 5), reason: code + ' · ' + (nrcNames[parseInt(code, 16)] || 'Unknown') };
+  const kwp = source.type === 'KWP2000',
+    sid = data.slice(3, 5),
+    escape = kwp && sid === '80',
+    code = escape ? data.slice(9, 11) : data.slice(6, 8),
+    names = kwp ? kwpNrcNames : nrcNames;
+  if (code.length !== 2) return null;
+  return { sid, reason: code + ' · ' + (names[parseInt(code, 16)] || 'Unknown') };
 }
-function udsName(x) {
+function diagnosticName(x, source = selected()) {
   const sid = x.data.slice(0, 2);
   if (sid === '7F') {
-    const nrc = negativeResponse(x.data);
+    const nrc = negativeResponse(x.data, source);
     return nrc ? 'NRC ' + nrc.reason : 'Malformed negative response';
   }
   const request = x.dir === 'TX' || x.note === 'Observed request' ? sid : byte(parseInt(sid, 16) - 64);
-  return find(request)?.[1] || 'Unknown';
+  return find(request, source)?.[1] || 'Unknown';
 }
-function udsDetails(e, source) {
-  if (source?.type !== 'UDS' || !['TX', 'RX'].includes(e.dir)) return '';
-  const nrc = negativeResponse(e.data);
+function diagnosticDetails(e, source) {
+  if (!isDiagnostic(source) || !['TX', 'RX'].includes(e.dir)) return '';
+  const nrc = negativeResponse(e.data, source);
   if (!nrc) return '';
-  const service = find(nrc.sid)?.[1] || 'Unknown';
+  const service = find(nrc.sid, source)?.[1] || 'Unknown';
   return (
-    '<span class="small">Service</span><span>' + esc(nrc.sid + ' · ' + service) + '</span>' +
-    '<span class="small">NRC</span><span class="err">' + esc(nrc.reason) + '</span>'
+    '<span class="small">Service</span><span>' +
+    esc(nrc.sid + ' · ' + service) +
+    '</span>' +
+    '<span class="small">NRC</span><span class="err">' +
+    esc(nrc.reason) +
+    '</span>'
   );
 }
 function columnLabels(n) {
@@ -623,7 +668,7 @@ function columnLabels(n) {
       ? { layer: 'Layer', id: 'ID / SID' }
       : n.type === 'CAN'
         ? { id: 'CAN ID' }
-        : n.type === 'UDS'
+        : isDiagnostic(n)
           ? { id: 'SID', service: 'Service' }
           : {}),
     bytes: 'Bytes',
@@ -718,12 +763,14 @@ function trafficCell(key, e, source, noticeColumn) {
       return '<td class="label" title="' + name + '">' + name + '</td>';
     }
     case 'id':
-      return '<td>' + esc(e.can || (source?.type === 'UDS' ? e.data.slice(0, 2) : '')) + '</td>';
+      return '<td>' + esc(e.can || (isDiagnostic(source) ? e.data.slice(0, 2) : '')) + '</td>';
     case 'service': {
-      const service = notice ? '' : udsName(e);
+      const service = notice ? '' : diagnosticName(e, source);
       const desc =
         esc(service) +
-        (service && e.note && !['positive', 'negative', 'pending'].includes(e.note) ? ' · ' + esc(e.note) : '');
+        (service && e.note && !['positive', 'negative', 'pending'].includes(e.note)
+          ? ' · ' + esc(e.note)
+          : '');
       return (
         '<td title="' +
         desc +
@@ -821,7 +868,7 @@ function log(follow = false, scrollY = box.scrollTop) {
         (e.brs ? 'BRS ' : '') +
         (e.rtr ? 'RTR' : '') +
         '</b><div class="payload">' +
-        udsDetails(e, source) +
+        diagnosticDetails(e, source) +
         '<span class="small">Data (hex)</span><span>' +
         esc(e.data) +
         '</span><span class="small">Data (ASCII)</span><span class="ascii">' +
@@ -883,9 +930,9 @@ async function expand(row) {
 function draft() {
   const n = selected();
   const virtual = root(n)?.device?.startsWith('virtual-');
-  return (drafts[n.id] ??= {
+  return (drafts[n.type + ':' + n.id] ??= {
     sid: 'raw',
-    manual: virtual ? '22 69 6A' : '',
+    manual: virtual ? (n.type === 'KWP2000' ? '21 01' : '22 69 6A') : '',
     values: {},
     data: !virtual
       ? ''
@@ -912,15 +959,16 @@ function build() {
     const text = d.values[d.sid + '_' + i] ?? def;
     let h;
     try {
-      h = asHex(text, rule === '?');
+      h = asHex(text, rule?.startsWith('?'));
     } catch {
       throw Error(name + ' requires complete hex bytes.');
     }
     if (rule === 'd' && len(h) % 2) throw Error('Each DID must contain two bytes.');
+    if (rule === '?1' && len(h) > 1) throw Error(name + ' takes one byte.');
     if (Number(rule) && len(h) !== Number(rule)) throw Error(name + ' requires ' + rule + ' byte(s).');
     return h;
   });
-  if (['23', '34', '35', '3D'].includes(d.sid)) {
+  if (selected().type === 'UDS' && ['23', '34', '35', '3D'].includes(d.sid)) {
     let idx = ['34', '35'].includes(d.sid) ? 1 : 0,
       f = parseInt(pieces[idx], 16);
     if ((f & 15) !== len(pieces[idx + 1]) || f >> 4 !== len(pieces[idx + 2]))
@@ -940,7 +988,10 @@ async function preview() {
     key = ++previewKey;
   if (!target) return;
   try {
-    const data = draft().sid === 'raw' ? asHex(draft().manual, true) : (await rpc('encode', fields())).data;
+    const data =
+      draft().sid === 'raw'
+        ? asHex(draft().manual, true)
+        : (await rpc('encode', { ...fields(), protocol: selected().type })).data;
     if (key !== previewKey) return;
     target.textContent = data;
     target.className = 'mono tx';
@@ -959,23 +1010,29 @@ function editor() {
     return;
   }
   const d = draft(),
-    uds = n.type === 'UDS',
+    diagnostic = isDiagnostic(n),
     can = n.type === 'CAN',
-    label = uds ? 'Send request' : can ? 'Send frame' : n.type === 'UART' ? 'Send bytes' : 'Send message';
+    label = diagnostic
+      ? 'Send request'
+      : can
+        ? 'Send frame'
+        : n.type === 'UART'
+          ? 'Send bytes'
+          : 'Send message';
   let s =
     '<div class="tabs">' +
-    (uds
+    (diagnostic
       ? act('sendtab', 'Send', tab === 'send' ? 'selected' : '') +
         act('tester', 'Tester present', tab === 'tester' ? 'selected' : '')
       : '<b style="padding:7px 0">' + label + '</b>') +
     '<div class="right flex">' +
-    (uds ? '<div id="tpstate" class="flex"></div>' : '') +
+    (diagnostic ? '<div id="tpstate" class="flex"></div>' : '') +
     '<button class="plain shortcuts" title="Double-click a message to copy it into Send. Click the arrow to inspect the packet.&#10;' +
     'In frame and message fields, ↑ / ↓ recall history. Enter sends and clears.&#10;' +
     'Shift+Enter retains the message. Hold Shift+Enter to repeat.&#10;' +
     'Ctrl+S saves the configuration. Ctrl+O loads a configuration.">Shortcuts</button>' +
     '</div></div><div class="edit">';
-  if (!uds) {
+  if (!diagnostic) {
     s +=
       '<div class="fields">' +
       (can ? field('CAN ID (hex)', 'canid', d.can, 'short', 'maxlength="10"') : '') +
@@ -988,7 +1045,11 @@ function editor() {
       field('Message (hex)', 'keepmsg', n.message, 'fill') +
       field('Interval (ms)', 'interval', n.interval, 'short', num) +
       act('start', channel(n)?.remaining_ms != null ? 'Restart' : 'Start', 'accent') +
-      '</div><div class="small">Sends the exact bytes entered. Use 3E 00 for a response or 3E 80 to suppress it.</div>';
+      '</div><div class="small">Sends the exact bytes entered. ' +
+      (n.type === 'KWP2000'
+        ? 'Use 3E or 3E 01 for a response or 3E 02 to suppress it.'
+        : 'Use 3E 00 for a response or 3E 80 to suppress it.') +
+      '</div>';
   } else {
     const count = defs(d.sid).length || 1;
     s +=
@@ -996,7 +1057,7 @@ function editor() {
       (count > 2 ? 'many' : '') +
       '"><label class="service">Service<select id="service">' +
       opt('raw', 'Manual entry', d.sid) +
-      sidList.map((a) => opt(a[0], a[0] + '  ' + a[1], d.sid)).join('') +
+      catalogs[n.type].map((a) => opt(a[0], a[0] + '  ' + a[1], d.sid)).join('') +
       '</select></label>';
     s +=
       d.sid === 'raw'
@@ -1099,7 +1160,7 @@ function int(id) {
 let timingQueue = Promise.resolve();
 function timing() {
   const n = selected();
-  if (n.type !== 'UDS') return timingQueue;
+  if (!isDiagnostic(n)) return timingQueue;
   const change = el('noresp')
     ? { no_response_timeout_ms: int('noresp'), timeout_ms: int('total') }
     : { message: asHex(el('keepmsg').value), interval: int('interval') };
@@ -1132,17 +1193,17 @@ async function send(keep) {
   if (!active(n)) throw Error('Connect the interface first.');
   sending = true;
   try {
-    if (n.type === 'UDS') await timing();
+    if (isDiagnostic(n)) await timing();
     if (selection !== n.id) throw Error('Target changed. Request cancelled.');
     const can = n.type === 'CAN',
-      uds = n.type === 'UDS';
-    const args = uds
+      diagnostic = isDiagnostic(n);
+    const args = diagnostic
       ? d.sid === 'raw'
         ? { data: asHex(d.manual) }
         : fields()
       : { data: asHex(d.data, can), can_id: can ? address(d.can) : '' };
     const result = await rpc('send', { ...args, layer: n.id, revision });
-    if (!uds) {
+    if (!diagnostic) {
       const list = (history[n.id] ??= []);
       if (list[0]?.data !== args.data || list[0]?.can !== args.can_id)
         list.unshift({ can: args.can_id, data: args.data });
@@ -1182,7 +1243,7 @@ function duplicate(row) {
   const n = selected(),
     d = draft();
   tab = 'send';
-  if (n.type === 'UDS') {
+  if (isDiagnostic(n)) {
     d.manual = e.data;
     d.sid = 'raw';
     const sid = e.data.slice(0, 2),
@@ -1191,7 +1252,7 @@ function duplicate(row) {
       const parts = defs(sid),
         values = [];
       for (const [name, def, rule] of parts) {
-        const take = Number(rule) || args.length;
+        const take = rule === '?1' ? 1 : Number(rule) || args.length;
         values.push(args.splice(0, take).join(' '));
       }
       if (!args.length) {
@@ -1461,11 +1522,15 @@ function addresses(n, bus) {
 }
 const childKind = (type) => (type === 'CAN' ? 'ISO-TP' : type === 'UART' ? 'COBS' : 'UDS');
 function addChild() {
-  const type = childKind(selected().type);
+  const type = childKind(selected().type),
+    chooseProtocol = selected().type === 'ISO-TP';
   dialog(
     'child',
-    'Add ' + type,
-    nameField(type) +
+    chooseProtocol ? 'Add diagnostic' : 'Add ' + type,
+    (chooseProtocol
+      ? '<label>Protocol<select id="protocol"><option value="UDS">UDS · ISO 14229-1</option><option value="KWP2000">KWP2000 · ISO 14230-3</option></select></label>'
+      : '') +
+      nameField(type) +
       (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, selected()) : '') +
       check('monitor', 'Passive'),
     'Add',
@@ -1503,7 +1568,7 @@ function config() {
         .join('') +
       '</select></label>';
     if (n.type === 'ISO-TP') s += addresses(n, node(n.parent));
-    if (n.type === 'UDS')
+    if (isDiagnostic(n))
       s +=
         field('no_response_timeout_ms', 'noms', n.no_response_timeout_ms, '', num) +
         field('timeout_ms', 'maxms', n.timeout_ms, '', num) +
@@ -1685,7 +1750,7 @@ async function apply() {
   }
   if (modal === 'child') {
     const id = uid(),
-      type = childKind(n.type);
+      type = el('protocol')?.value || childKind(n.type);
     const layer = { id, type, name, parent: n.id, passive: el('monitor').checked };
     if (el('tx'))
       Object.assign(layer, {
@@ -1939,6 +2004,10 @@ r.addEventListener('change', (e) => {
     el('portRate' + e.target.value).disabled = !e.target.checked;
     return;
   }
+  if (id === 'protocol') {
+    if (['UDS', 'KWP2000'].includes(el('custom').value)) el('custom').value = e.target.value;
+    return;
+  }
   if (id === 'newdev') {
     addOptions();
     return;
@@ -2034,6 +2103,9 @@ r.addEventListener('drop', (e) => {
 });
 el('logo').innerHTML = icons.icon;
 attempt(async () => {
-  sidList = await rpc('services');
+  [catalogs.UDS, catalogs.KWP2000] = await Promise.all([
+    rpc('services'),
+    rpc('services', { protocol: 'KWP2000' }),
+  ]);
   await sync();
 });

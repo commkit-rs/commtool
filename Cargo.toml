@@ -17,6 +17,7 @@ commkit-link-uart = { path = "../commkit-link-uart" }
 commkit-tp-cobs = { path = "../commkit-tp-cobs" }
 commkit-tp-iso-15765-2 = { path = "../commkit-tp-iso-15765-2" }
 commkit-diag-iso-14229-1 = { path = "../commkit-diag-iso-14229-1" }
+commkit-diag-iso-14230-3 = { path = "../commkit-diag-iso-14230-3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["local-offset"] }

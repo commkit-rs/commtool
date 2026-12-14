@@ -1,9 +1,11 @@
 mod bus;
 mod channel;
 mod config;
+mod diag;
 mod engine;
 mod filters;
 mod io;
+mod kwp;
 mod trace;
 mod uds;
 type Result<T> = std::result::Result<T, String>;
@@ -34,21 +36,22 @@ fn run() -> Result<()> {
         match a.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "commtool [--config <file.ctcfg> | --demo] [--mcp] [--gui]\ncommtool --list | --services"
+                    "commtool [--config <file.ctcfg> | --demo] [--mcp] [--gui]\ncommtool --list | --services [UDS|KWP2000]"
                 );
                 return Ok(());
             }
-            "--list" | "--services" => {
+            "--list" => {
+                println!("{}", client.call("interfaces", json!({}))?);
+                return Ok(());
+            }
+            "--services" => {
+                let protocol = args
+                    .next()
+                    .unwrap_or_else(|| "UDS".into())
+                    .to_ascii_uppercase();
                 println!(
                     "{}",
-                    client.call(
-                        if a == "--list" {
-                            "interfaces"
-                        } else {
-                            "services"
-                        },
-                        json!({})
-                    )?
+                    client.call("services", json!({"protocol": protocol}))?
                 );
                 return Ok(());
             }

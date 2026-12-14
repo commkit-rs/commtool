@@ -399,6 +399,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "commkit-diag-iso-14230-3"
+version = "0.1.0"
+dependencies = [
+ "commkit",
+ "commkit-diag",
+]
+
+[[package]]
 name = "commkit-hal-desktop"
 version = "0.1.0"
 dependencies = [
@@ -468,6 +476,7 @@ version = "0.1.0"
 dependencies = [
  "commkit",
  "commkit-diag-iso-14229-1",
+ "commkit-diag-iso-14230-3",
  "commkit-hal-desktop",
  "commkit-hal-j2534",
  "commkit-hal-peak-can",

@@ -13,6 +13,7 @@ fn tools() -> Vec<Value> {
     let number = json!({"type":"integer","minimum":0});
     let hex = json!({"type":"string","description":"Hexadecimal bytes, whitespace optional"});
     let sid = json!({"type":"string","description":"Two hexadecimal SID digits"});
+    let protocol = json!({"type":"string","enum":["UDS","KWP2000"],"default":"UDS"});
     let fields = json!({"type":"array","items":hex,"description":"Hex fields in services order. Use an empty string for an omitted optional field."});
     add(
         "devices",
@@ -52,7 +53,7 @@ fn tools() -> Vec<Value> {
     add(
         "workspace_apply",
         "Apply a complete v1 workspace with optimistic revision check. New or physically changed devices start disconnected. Use the current workspace as template.",
-        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses parent, tx and rx. COBS and UDS use parent. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
+        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses parent, tx and rx. COBS uses a UART parent. Add one diagnostic per transport. UDS supports ISO-TP and COBS, KWP2000 requires ISO-TP. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
         &["workspace", "revision"],
     );
     for (name, desc) in [
@@ -70,25 +71,25 @@ fn tools() -> Vec<Value> {
     }
     add(
         "services",
-        "Return UDS descriptors as [SID,name,field...]. Each field is label:default:width where ? is optional, d is a DID list and omitted width is variable.",
-        json!({}),
+        "Return UDS (default) or KWP2000 descriptors as [SID,name,field...]. Each field is label:default:width where ? is optional, ?1 is one optional byte in order, d is a DID list and omitted width is variable.",
+        json!({"protocol":protocol}),
         &[],
     );
     add(
         "encode",
-        "Validate a UDS request without transmitting.",
-        json!({"service":sid,"fields":fields}),
+        "Validate a UDS (default) or KWP2000 request without transmitting.",
+        json!({"protocol":protocol,"service":sid,"fields":fields}),
         &["service", "fields"],
     );
     add(
         "send",
-        "Transmit on an active connected layer. Supply data and a can_id for CAN, data for UART, transport or manual UDS, or service and fields for typed UDS. One transport or UDS send can wait behind Tester Present. Query request_result for UDS completion.",
+        "Transmit on an active connected layer. Supply data and a can_id for CAN, data for UART, transport or manual diagnostics, or service and fields for typed UDS or KWP2000. The layer selects the protocol. One send can wait behind Tester Present. Query request_result for completion.",
         json!({"layer":layer,"data":hex,"can_id":{"type":"string"},"service":sid,"fields":fields,"revision":number}),
         &["layer"],
     );
     add(
         "tester_present",
-        "Start or stop the configured periodic message on a UDS layer.",
+        "Start or stop the configured periodic message on a UDS or KWP2000 layer.",
         json!({"layer":layer,"enabled":{"type":"boolean"}}),
         &["layer", "enabled"],
     );
