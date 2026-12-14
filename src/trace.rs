@@ -1,0 +1,334 @@
+use crate::{
+    config::{hex, id_text},
+    io::Packet,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, VecDeque},
+    sync::Arc,
+    time::Instant,
+};
+
+const BLOCK: usize = 512;
+pub const MAX_ROWS: usize = 1_000_000;
+const BUDGET: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub time: u64,
+    pub id: String,
+    pub dir: String,
+    pub data: String,
+    pub can: String,
+    pub frames: Vec<u64>,
+    pub note: String,
+    pub request: Option<u64>,
+    pub fd: bool,
+    pub brs: bool,
+    pub rtr: bool,
+}
+impl Event {
+    fn cost(&self) -> usize {
+        size_of::<Self>()
+            + self.id.len()
+            + self.data.len()
+            + self.dir.len()
+            + self.can.len()
+            + self.note.len()
+            + self.frames.len() * 8
+            + size_of::<u64>()
+    }
+}
+
+// A save shares completed blocks. Only the live tail can require copy-on-write.
+#[derive(Clone, Default)]
+pub struct Capture {
+    blocks: VecDeque<Arc<Vec<Event>>>,
+    pub lost: u64,
+}
+impl Capture {
+    pub fn len(&self) -> usize {
+        self.blocks
+            .back()
+            .map_or(0, |tail| (self.blocks.len() - 1) * BLOCK + tail.len())
+    }
+    fn get(&self, i: usize) -> Option<&Event> {
+        self.blocks.get(i / BLOCK)?.get(i % BLOCK)
+    }
+    #[cfg(all(windows, feature = "desktop"))]
+    pub fn iter(&self) -> impl Iterator<Item = &Event> {
+        self.blocks.iter().flat_map(|b| b.iter())
+    }
+}
+
+pub struct Trace {
+    origin: Instant,
+    epoch: u64,
+    seq: u64,
+    cost: usize,
+    pub capture: Capture,
+    index: HashMap<String, VecDeque<u64>>,
+}
+impl Trace {
+    pub fn new() -> Self {
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let epoch =
+            (u64::from(now.hour()) * 3600 + u64::from(now.minute()) * 60 + u64::from(now.second()))
+                * 1000000
+                + u64::from(now.microsecond());
+        Self {
+            origin: Instant::now(),
+            epoch,
+            seq: 0,
+            cost: 0,
+            capture: Capture::default(),
+            index: HashMap::new(),
+        }
+    }
+    pub fn now(&self) -> u64 {
+        self.origin.elapsed().as_micros() as u64
+    }
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+    pub fn clear(&mut self) {
+        self.capture = Capture::default();
+        self.index.clear();
+        self.cost = 0
+    }
+    #[cfg(all(windows, feature = "desktop"))]
+    pub fn resume(&mut self) {
+        if let Some(last) = self.capture.blocks.back().and_then(|b| b.last()) {
+            self.epoch = self.epoch.max(last.time);
+        }
+        self.origin = Instant::now();
+    }
+    fn first(&self) -> u64 {
+        self.seq + 1 - self.capture.len() as u64
+    }
+    fn find(&self, seq: u64) -> Option<&Event> {
+        self.capture.get(seq.checked_sub(self.first())? as usize)
+    }
+    pub fn push(&mut self, item: Event) -> u64 {
+        self.seq = item.seq;
+        self.cost += item.cost();
+        if let Some(list) = self.index.get_mut(&item.id) {
+            list.push_back(item.seq)
+        } else {
+            self.index
+                .insert(item.id.clone(), VecDeque::from([item.seq]));
+        }
+        let blocks = &mut self.capture.blocks;
+        if blocks.back().is_none_or(|b| b.len() == BLOCK) {
+            blocks.push_back(Arc::new(Vec::with_capacity(BLOCK)));
+        }
+        Arc::make_mut(blocks.back_mut().unwrap()).push(item);
+        while self.capture.len() > MAX_ROWS || self.cost > BUDGET {
+            let old = self.capture.blocks.pop_front().unwrap();
+            self.capture.lost += old.len() as u64;
+            for e in old.iter() {
+                self.cost -= e.cost();
+                let list = self.index.get_mut(&e.id).unwrap();
+                list.pop_front();
+                if list.is_empty() {
+                    self.index.remove(&e.id);
+                }
+            }
+        }
+        self.seq
+    }
+    pub fn record(
+        &mut self,
+        id: &str,
+        dir: &'static str,
+        data: &[u8],
+        frames: &[u64],
+        note: &str,
+        request: Option<u64>,
+    ) -> u64 {
+        self.push(Event {
+            seq: self.seq + 1,
+            time: self.epoch + self.now(),
+            id: id.into(),
+            dir: dir.into(),
+            data: hex(data),
+            frames: frames.into(),
+            note: note.into(),
+            request,
+            can: String::new(),
+            fd: false,
+            brs: false,
+            rtr: false,
+        })
+    }
+    pub fn wire(&mut self, id: &str, dir: &'static str, p: &Packet, req: Option<u64>) -> u64 {
+        let frame = if let Packet::Frame(f) = p {
+            Some(f)
+        } else {
+            None
+        };
+        self.push(Event {
+            seq: self.seq + 1,
+            time: self.epoch + self.now(),
+            id: id.into(),
+            dir: dir.into(),
+            data: hex(p.data()),
+            can: frame.map(|f| id_text(f.id)).unwrap_or_default(),
+            frames: vec![],
+            note: String::new(),
+            request: req,
+            fd: frame.is_some_and(|f| f.fd),
+            brs: frame.is_some_and(|f| f.brs),
+            rtr: frame.is_some_and(|f| f.rtr),
+        })
+    }
+    pub fn error(&mut self, id: &str, note: &str) {
+        self.record(id, "ERR", &[], &[], note, None);
+    }
+    fn layers(&self, mut ids: Vec<String>) -> Vec<&VecDeque<u64>> {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.iter().filter_map(|id| self.index.get(id)).collect()
+    }
+    fn merged(lists: &[&VecDeque<u64>], from: u64) -> impl Iterator<Item = u64> {
+        let mut heap = BinaryHeap::new();
+        for (i, list) in lists.iter().enumerate() {
+            let j = list.partition_point(|&s| s < from);
+            if let Some(&s) = list.get(j) {
+                heap.push(Reverse((s, i, j)))
+            }
+        }
+        std::iter::from_fn(move || {
+            let Reverse((s, i, j)) = heap.pop()?;
+            if let Some(&next) = lists[i].get(j + 1) {
+                heap.push(Reverse((next, i, j + 1)))
+            }
+            Some(s)
+        })
+    }
+    pub fn summary(&self, ids: Vec<String>, anchor: u64) -> Value {
+        if ids.is_empty() {
+            return json!({"total":self.capture.len(),"last":self.seq,"before":anchor.saturating_sub(self.first()).min(self.capture.len() as u64)});
+        }
+        let mut total = 0;
+        let mut last = 0;
+        let mut before = 0;
+        for list in self.layers(ids) {
+            total += list.len();
+            last = last.max(*list.back().unwrap());
+            before += list.partition_point(|&s| s < anchor);
+        }
+        json!({"total":total,"last":last,"before":before})
+    }
+    // Locate a filtered row by rank, then merge only the requested slice.
+    // Each layer's sequence numbers are already sorted in capture order.
+    pub fn page(&self, ids: Vec<String>, start: Option<usize>, limit: usize) -> Value {
+        let all = ids.is_empty();
+        let lists = self.layers(ids);
+        let total: usize = if all {
+            self.capture.len()
+        } else {
+            lists.iter().map(|l| l.len()).sum()
+        };
+        let limit = limit.clamp(1, 256).min(total);
+        let start = start.unwrap_or(total).min(total - limit);
+        let mut events = Vec::with_capacity(limit);
+        if all {
+            events.extend((start..start + limit).map(|i| self.capture.get(i).unwrap()));
+        } else if lists.len() == 1 {
+            events.extend(
+                lists[0]
+                    .range(start..start + limit)
+                    .map(|&s| self.find(s).unwrap()),
+            );
+        } else if total > 0 {
+            let mut lo = self.first();
+            let mut hi = self.seq;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let rank: usize = lists.iter().map(|l| l.partition_point(|&s| s <= mid)).sum();
+                if rank <= start {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            events.extend(
+                Self::merged(&lists, lo)
+                    .take(limit)
+                    .map(|s| self.find(s).unwrap()),
+            );
+        }
+        json!({"events":events,"start":start,"total":total,"latest":self.seq,"lost":self.capture.lost})
+    }
+    pub fn read(&self, after: u64, limit: usize, ids: Vec<String>) -> Value {
+        let first = self.first();
+        let mut entries = vec![];
+        let mut cursor = self.seq;
+        let mut size = 0;
+        let from = after.saturating_add(1).max(first);
+        let all = ids.is_empty();
+        let lists = self.layers(ids);
+        let unfiltered = all.then_some(from..=self.seq).into_iter().flatten();
+        for seq in unfiltered.chain(Self::merged(&lists, from)) {
+            let row = self.find(seq).unwrap();
+            entries.push(row);
+            size += row.data.len() + 8 * row.frames.len();
+            if entries.len() >= limit.clamp(1, 1024) || size >= 256 * 1024 {
+                cursor = row.seq;
+                break;
+            }
+        }
+        json!({"events":entries,"cursor":cursor,"lost":first.saturating_sub(after.saturating_add(1)),"latest":self.seq})
+    }
+    pub fn inspect(&self, seq: u64) -> Value {
+        let Some(event) = self.find(seq) else {
+            return Value::Null;
+        };
+        json!({"event":event,"frames":event.frames.iter().map(|s|self.find(*s)).collect::<Vec<_>>()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_views_across_eviction() {
+        let mut t = Trace::new();
+        for i in 0..BLOCK * 3 {
+            t.record(["a", "b", "c"][i % 3], "RX", &[1], &[], "", None);
+        }
+        let sources = vec!["a".to_owned(), "c".to_owned(), "a".to_owned()];
+        let view = t.page(sources.clone(), Some(400), 2);
+        assert_eq!(view["total"], 1024);
+        assert_eq!(view["events"][0]["seq"], 601);
+        assert_eq!(view["events"][1]["seq"], 603);
+        let snapshot = t.capture.clone();
+        // Exercise the real budget path without allocating hundreds of MiB.
+        t.cost = BUDGET;
+        t.record("b", "RX", &[], &[1], "", None);
+        assert_eq!(snapshot.len(), 1536);
+        assert_eq!(snapshot.get(0).unwrap().seq, 1);
+        assert_eq!(t.capture.lost, 512);
+        assert_eq!(t.summary(sources.clone(), 601)["before"], 59);
+        assert_eq!(
+            t.page(sources.clone(), Some(59), 2)["events"],
+            view["events"]
+        );
+        let page = t.read(0, 2, sources);
+        assert_eq!(page["lost"], 512);
+        assert_eq!(page["cursor"], 514);
+        assert_eq!(page["events"][0]["seq"], 513);
+        assert_eq!(t.inspect(1537)["frames"], json!([null]));
+        assert_eq!(t.page(vec![], None, 1)["events"][0]["seq"], 1537);
+        assert_eq!(t.page(vec!["missing".into()], None, 2)["total"], 0);
+        t.clear();
+        assert_eq!(t.capture.lost, 0);
+        assert_eq!(t.page(vec!["a".into()], None, 2)["total"], 0);
+    }
+}

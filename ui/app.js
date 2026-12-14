@@ -1,0 +1,1730 @@
+'use strict';
+const r = document.getElementById('ctdesk'),
+  q = (id) => r.querySelector('#ct' + id),
+  el = (id) => document.getElementById(id);
+const icon = (name) => icons[name] || '';
+const esc = (x) =>
+  String(x ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+const act = (a, t, c = '', extra = '') =>
+  '<button type="button" class="' + c + '" data-do="' + a + '" ' + extra + '>' + t + '</button>';
+const field = (name, id, v, cls = '', extra = '') =>
+  '<label class="' +
+  cls +
+  '">' +
+  name +
+  '<input id="' +
+  id +
+  '" autocomplete="off" spellcheck="false" value="' +
+  esc(v) +
+  '" ' +
+  extra +
+  '></label>';
+const opt = (key, label, current) =>
+  '<option value="' + esc(key) + '" ' + (key === current ? 'selected' : '') + '>' + esc(label) + '</option>';
+const num = 'type="number" min="1" max="3600000" step="1"';
+let sidList = [],
+  ws = { name: '', nodes: [], logs: [] },
+  live = [],
+  revision = -1,
+  dirty = false;
+let tab = 'send',
+  modal = '',
+  drag = '',
+  rows = [],
+  expanded = null,
+  selection = '';
+let drafts = Object.create(null),
+  history = Object.create(null);
+let rpcId = 0;
+const requests = new Map();
+function rpc(method, args = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++rpcId;
+    requests.set(id, { resolve, reject });
+    window.ipc.postMessage(JSON.stringify({ id, method, args }));
+  });
+}
+window.reply = ({ id, error, value }) => {
+  const entry = requests.get(id);
+  requests.delete(id);
+  if (entry) error ? entry.reject(new Error(error)) : entry.resolve(value);
+};
+const find = (sid) => sidList.find((a) => a[0] === sid);
+const clean = (s) => String(s).toUpperCase().replace(/\s/g, '');
+function asHex(s, empty = false) {
+  const h = clean(s);
+  if ((!h && !empty) || h.length % 2 || /[^A-F0-9]/.test(h)) throw Error('Enter complete hex bytes.');
+  return (h.match(/../g) || []).join(' ');
+}
+function address(s) {
+  const h = clean(s).replace(/^0X/, '');
+  if (!/^[0-9A-F]{1,8}$/.test(h) || parseInt(h, 16) > 0x1fffffff) throw Error('Invalid CAN ID.');
+  return h;
+}
+const len = (h) => (h ? h.split(' ').length : 0),
+  byte = (n) => n.toString(16).toUpperCase().padStart(2, '0');
+const node = (id) => ws.nodes.find((n) => n.id === id);
+const allTraffic = { id: '#all', name: 'All traffic', sources: [] };
+const selected = () =>
+  selection === allTraffic.id
+    ? allTraffic
+    : node(selection) || ws.logs.find((l) => l.id === selection) || { name: 'Workspace', sources: [] };
+const root = (n) => (n?.parent ? root(node(n.parent)) : n);
+const connection = (n) => live.find((b) => b.id === root(n)?.id);
+const channel = (n) => connection(n)?.channels.find((c) => c.id === n.id || c.diag === n.id);
+const active = (n) => connection(n)?.connected && !connection(n).recovering && !passive(n);
+function passive(n) {
+  return !n || n.sources ? null : n.passive ? n : n.parent ? passive(node(n.parent)) : null;
+}
+function requireActive(n) {
+  const owner = passive(n);
+  if (owner) throw Error(owner.name + ' is passive.');
+}
+function badge(n) {
+  const owner = passive(n);
+  if (!owner) return '';
+  const hint = owner === n ? 'Passive' : 'Passive via ' + owner.name;
+  return (
+    '<span class="passive" role="img" aria-label="' +
+    esc(hint) +
+    '" title="' +
+    esc(hint) +
+    '">' +
+    icon('passive') +
+    '</span>'
+  );
+}
+const validParent = (n, p) =>
+  !!p &&
+  (n.type === 'UDS'
+    ? ['COBS', 'ISO-TP'].includes(p.type)
+    : n.type === 'ISO-TP'
+      ? p.type === 'CAN' && (!n.fd || p.fd)
+      : n.type === 'COBS'
+        ? p.type === 'UART'
+        : false);
+function status(msg, bad = false) {
+  q('status').textContent = msg;
+  q('status').className = bad ? 'err' : '';
+}
+function stamp(us) {
+  const z = (n) => String(Math.floor(n)).padStart(2, '0');
+  return (
+    z((us / 3600000000) % 24) +
+    ':' +
+    z((us / 60000000) % 60) +
+    ':' +
+    (ws.clock === 'micro'
+      ? String(us % 60000000).padStart(8, '0')
+      : z((us / 1000000) % 60) + '.' + String(us % 1000000).padStart(6, '0'))
+  );
+}
+function attempt(fn) {
+  Promise.resolve()
+    .then(fn)
+    .catch((e) => {
+      if (el('dialogerr')) el('dialogerr').textContent = e.message;
+      else status(e.message, true);
+    });
+}
+function state(update, force = false) {
+  if (update.revision < revision) return;
+  const changed = update.workspace && (update.revision !== revision || force);
+  const linksChanged =
+    JSON.stringify(live.map((x) => [x.id, x.connected, x.recovering, x.error])) !==
+    JSON.stringify(update.buses.map((x) => [x.id, x.connected, x.recovering, x.error]));
+  live = update.buses;
+  retained = update.retained;
+  if (changed) {
+    ws = update.workspace;
+    revision = update.revision;
+    if (!selected().id) selection = ws.nodes[0]?.id || '';
+    if (modal === 'filters' || modal === 'columns') close();
+    render();
+  } else if (linksChanged) {
+    tree();
+    heading();
+  }
+  updateTimer();
+}
+async function commit(change, target = selection) {
+  const next = structuredClone(ws);
+  change(next);
+  for (const id of Object.keys(next.columns || {})) {
+    if (id !== allTraffic.id && !next.nodes.some((n) => n.id === id) && !next.logs.some((l) => l.id === id))
+      delete next.columns[id];
+  }
+  const value = await rpc('workspace_apply', { revision, workspace: next });
+  dirty = true;
+  selection = target;
+  expanded = null;
+  close();
+  state(value, true);
+}
+let fileBusy = false;
+async function changeFile(action) {
+  if (fileBusy) return;
+  const replace = ['load', 'load_log', 'demo'].includes(action);
+  if (
+    replace &&
+    (dirty || retained || live.some((b) => b.connected)) &&
+    !confirm(
+      'Replace the workspace and its captured rows? Interfaces will disconnect. Save a .ctlog first to keep the capture.',
+    )
+  )
+    return;
+  fileBusy = true;
+  try {
+    await timingQueue;
+    status(action === 'export_can' ? 'Exporting CAN…' : replace ? 'Opening…' : 'Saving…');
+    const v = await rpc(action, { revision });
+    if (!v) {
+      status('Cancelled');
+      return;
+    }
+    if (action === 'save_log' || action === 'export_can') {
+      const skipped = v.skipped ? ' · ' + v.skipped.toLocaleString() + ' FD/RTR skipped' : '';
+      status(v.file + ' · ' + v.rows.toLocaleString() + ' rows saved' + skipped, !!skipped);
+      return;
+    }
+    if (replace) {
+      drafts = Object.create(null);
+      history = Object.create(null);
+      tab = 'send';
+      selection = action === 'demo' ? 'd' : action === 'load_log' ? allTraffic.id : '';
+    }
+    dirty = false;
+    state(v, true);
+    status(
+      action === 'demo'
+        ? 'Virtual devices connected'
+        : (action === 'save' ? 'Saved ' : 'Loaded ') + (v.file || ws.name + '.ctcfg'),
+    );
+  } finally {
+    fileBusy = false;
+  }
+}
+
+// The scrollbar represents all matching events. Only a viewport plus overscan
+// is requested, and a burst of scroll events coalesces to one pending lookup.
+const box = q('log'),
+  rowHeight = parseInt(getComputedStyle(r).getPropertyValue('--rh'));
+let retained = 0,
+  total = 0,
+  start = 0,
+  lost = 0,
+  following = true,
+  generation = 0,
+  pageSeq = 0;
+let fetching = false,
+  scheduled = false;
+function counts() {
+  const html =
+    total.toLocaleString() +
+    ' rows ' +
+    (lost
+      ? '<span class="err" title="Older rows expired across all layers">' +
+        lost.toLocaleString() +
+        ' expired</span> '
+      : '') +
+    (!following || expanded ? act('latest', 'Latest', 'plain mutebtn') : '');
+  if (q('count').innerHTML !== html) q('count').innerHTML = html;
+}
+function spacer(n, cols) {
+  return n
+    ? '<tr class="spacer" aria-hidden="true"><td colspan="' +
+        cols +
+        '" style="height:' +
+        n * rowHeight +
+        'px"></td></tr>'
+    : '';
+}
+function firstVisible() {
+  let y = box.scrollTop;
+  const detail = expanded && box.querySelector('.detail');
+  if (detail) y -= Math.min(detail.offsetHeight, Math.max(0, y - detail.offsetTop + 27));
+  return Math.floor(y / rowHeight);
+}
+function requestPage() {
+  if (!selection || scheduled) return;
+  scheduled = true;
+  if (!fetching) requestAnimationFrame(() => attempt(fetchPage));
+}
+async function fetchPage() {
+  scheduled = false;
+  fetching = true;
+  const g = generation,
+    tail = following;
+  const limit = Math.min(256, Math.max(96, Math.ceil(box.clientHeight / rowHeight) + 80));
+  const from = tail ? null : Math.max(0, firstVisible() - 40);
+  try {
+    const page = await rpc('trace_page', { layers: sources(), start: from, limit });
+    if (g !== generation || tail !== following) return;
+    if (!tail && Math.abs(Math.max(0, firstVisible() - 40) - from) > 24) {
+      requestPage();
+      return;
+    }
+    rows = page.events;
+    start = page.start;
+    total = page.total;
+    pageSeq = page.latest;
+    lost = page.lost;
+    if (expanded && !rows.some((e) => e.seq === expanded.event.seq)) {
+      const y = firstVisible() * rowHeight;
+      expanded = null;
+      log(false, y);
+    } else log(tail);
+  } finally {
+    fetching = false;
+    if (scheduled) requestAnimationFrame(() => attempt(fetchPage));
+  }
+}
+function latest() {
+  following = true;
+  expanded = null;
+  requestPage();
+}
+function onScroll() {
+  if (!rows.length) return;
+  const was = following;
+  following = !expanded && box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
+  if (was !== following) counts();
+  const first = firstVisible();
+  const end = start + rows.length;
+  if (
+    (first < start + 12 && start > 0) ||
+    (first + Math.ceil(box.clientHeight / rowHeight) > end - 12 && end < total) ||
+    (following && end < total)
+  )
+    requestPage();
+}
+box.addEventListener('scroll', onScroll);
+new ResizeObserver(() => {
+  if (following) box.scrollTop = box.scrollHeight;
+  onScroll();
+}).observe(box);
+
+async function sync() {
+  try {
+    const g = generation,
+      anchor = rows[0]?.seq;
+    const update = await rpc('sync', { revision, layers: sources(), anchor });
+    if (update.revision < revision) return;
+    state(update);
+    if (!selection || g !== generation || update.latest < pageSeq || anchor !== rows[0]?.seq) return;
+    const view = update.view;
+    if (lost !== update.lost) {
+      lost = update.lost;
+      if (!following && anchor) {
+        const shift = Math.max(0, start - view.before);
+        start = view.before;
+        total = view.total;
+        log(false, Math.max(0, box.scrollTop - shift * rowHeight));
+      }
+      requestPage();
+    } else if (following && view.last > pageSeq) requestPage();
+    else if (!following && total !== view.total) {
+      total = view.total;
+      const bottom = box.querySelector('tbody > .spacer:last-child td');
+      if (bottom) bottom.style.height = (total - start - rows.length) * rowHeight + 'px';
+      else if (total > start + rows.length)
+        box
+          .querySelector('tbody')
+          ?.insertAdjacentHTML(
+            'beforeend',
+            spacer(total - start - rows.length, box.querySelectorAll('th').length),
+          );
+      counts();
+    }
+  } catch (e) {
+    status(e.message, true);
+  } finally {
+    setTimeout(sync, 65);
+  }
+}
+function tree() {
+  function item(n, i = 0) {
+    const kids = ws.nodes.filter((a) => a.parent === n.id);
+    const glyph = n.sources
+      ? 'logger'
+      : n.type === 'UDS'
+        ? 'diagnostics'
+        : n.parent
+          ? 'transport'
+          : 'interface';
+    const dot =
+      n.sources || n.parent
+        ? ''
+        : '<span class="dot ' +
+          (connection(n)?.recovering ? 'recovering' : connection(n)?.connected ? 'online' : '') +
+          '"></span>';
+    return (
+      act(
+        'view',
+        (i ? '<span class="twig"></span>' : '') +
+          icon(glyph) +
+          '<span class="nm" title="' +
+          esc(n.name) +
+          '">' +
+          esc(n.name) +
+          '</span>' +
+          badge(n) +
+          '<span class="kind">' +
+          esc(n === allTraffic ? '' : n.type || n.sources.length) +
+          '</span>' +
+          dot,
+        'node ' + (n.id === selection ? 'sel' : ''),
+        'style="--indent:' + i + '" data-id="' + n.id + '" ' + (n.parent ? 'draggable="true"' : ''),
+      ) + kids.map((c) => item(c, i + 1)).join('')
+    );
+  }
+  const n = selected(),
+    hasChild = ws.nodes.some((layer) => layer.parent === n.id);
+  const transport = n.type === 'CAN' || (n.type === 'UART' && !hasChild);
+  const diagnostic = ['ISO-TP', 'COBS'].includes(n.type) && !hasChild;
+  function addButton(action, glyph, label, enabled = true) {
+    return act(
+      action,
+      icon('add') + icon(glyph),
+      'plain layer-add',
+      'aria-label="' + label + '" title="' + label + '"' + (enabled ? '' : ' disabled'),
+    );
+  }
+  q('tree').innerHTML =
+    '<div class="layer-tools" role="group" aria-label="Add layers">' +
+    addButton('add', 'interface', 'Add interface') +
+    addButton(
+      'transport',
+      'transport',
+      transport ? 'Add transport · ' + childKind(n.type) : 'Add transport',
+      transport,
+    ) +
+    addButton('diagnostic', 'diagnostics', 'Add diagnostic · UDS', diagnostic) +
+    '</div>' +
+    ws.nodes
+      .filter((n) => !n.parent)
+      .map((n) => item(n))
+      .join('') +
+    '<div class="section sidehead tools"><span>Log windows</span>' +
+    act('logger', icon('add'), 'plain ico', 'aria-label="Add logger" title="Add logger"') +
+    '</div>' +
+    item(allTraffic) +
+    ws.logs.map((l) => item(l)).join('');
+  q('file').textContent = ws.name + '.ctcfg' + (dirty ? ' *' : '');
+  r.querySelector('[data-do=logger]').disabled = !ws.nodes.length;
+}
+function heading() {
+  const n = selected(),
+    p = node(n.parent),
+    link = connection(n);
+  if (!n.id) {
+    q('head').innerHTML = '<b>Workspace</b>';
+    return;
+  }
+  const columns = act('columns', 'Columns…');
+  if (n === allTraffic) {
+    q('head').innerHTML =
+      '<b>All traffic</b><span class="grow small">All interfaces and layers</span>' + columns;
+    return;
+  }
+  if (n.sources) {
+    q('head').innerHTML =
+      '<b>' +
+      esc(n.name) +
+      '</b><span class="grow small">' +
+      n.sources.map((id) => esc(node(id)?.name)).join(' + ') +
+      '</span>' +
+      columns +
+      act('editlog', 'Sources…');
+    return;
+  }
+  const info = !p
+    ? n.device +
+      ' · ' +
+      (n.type === 'UART' ? n.rate + ' 8N1' : (n.fd ? 'FD · ' : '') + n.rate / 1000 + ' kbit/s')
+    : n.type === 'ISO-TP'
+      ? p.name + ' · ' + (n.fd ? 'CAN FD' : 'Classic CAN') + ' · ' + n.tx + ' ↔ ' + n.rx
+      : n.type === 'UDS'
+        ? node(p.parent).name +
+          ' / ' +
+          p.name +
+          (p.type === 'ISO-TP' ? (p.fd ? ' · CAN FD' : ' · Classic CAN') : '') +
+          ' / UDS'
+        : p.name + ' / COBS';
+  const inherited = passive(p);
+  const mode = n.device?.startsWith('j2534:')
+    ? '<span class="small" title="Hardware listen-only unavailable on J2534">Active</span>'
+    : '<select class="modepicker" id="mode" aria-label="Layer mode">' +
+      opt('active', 'Active', n.passive ? '' : 'active') +
+      opt('passive', 'Passive', n.passive ? 'passive' : '') +
+      '</select>';
+  q('head').innerHTML =
+    '<b>' +
+    esc(n.name) +
+    '</b><span title="' +
+    esc(info) +
+    '" class="small grow">' +
+    esc(info) +
+    '</span>' +
+    (inherited && !n.passive
+      ? '<span class="passive" title="Passive via ' + esc(inherited.name) + '">' + icon('passive') + '</span>'
+      : '') +
+    mode +
+    columns +
+    (root(n).type === 'CAN' ? act('filters', 'Filters…') : '') +
+    act('config', 'Configure…') +
+    (!p || !link?.connected
+      ? act('connect', link?.connected ? 'Disconnect' : 'Connect', link?.connected ? '' : 'accent')
+      : '') +
+    act(
+      'delete',
+      icon('remove'),
+      'plain ico',
+      'aria-label="Remove layer" title="Remove ' + (p ? 'layer' : 'interface') + '"',
+    );
+}
+const sources = () => selected().sources || [selection];
+function udsName(x) {
+  const sid = x.data.slice(0, 2),
+    neg = sid === '7F',
+    s = neg
+      ? x.data.slice(3, 5)
+      : x.dir === 'TX' || x.note === 'Observed request'
+        ? sid
+        : byte(parseInt(sid, 16) - 64);
+  return neg ? 'NRC ' + x.data.slice(6, 8) + ' · ' + (find(s)?.[1] || s) : find(s)?.[1] || 'Unknown';
+}
+function columnLabels(n) {
+  return {
+    time: 'Time',
+    dir: 'Dir',
+    ...(n.sources
+      ? { layer: 'Layer', id: 'ID / SID' }
+      : n.type === 'CAN'
+        ? { id: 'CAN ID' }
+        : n.type === 'UDS'
+          ? { id: 'SID', service: 'Service' }
+          : {}),
+    bytes: 'Bytes',
+    hex: 'Data (hex)',
+    ascii: 'Data (ASCII)',
+  };
+}
+const defaultColumns = (labels) => Object.keys(labels).filter((key) => key !== 'ascii');
+function visibleColumns(n, labels) {
+  return ws.columns && Object.hasOwn(ws.columns, n.id) ? ws.columns[n.id] : defaultColumns(labels);
+}
+function columnList(labels, visible) {
+  const order = [...visible, ...Object.keys(labels).filter((key) => !visible.includes(key))];
+  return order
+    .map((key) => {
+      const label = labels[key];
+      const move = (dir) =>
+        act(
+          'move-' + dir,
+          icon('expand'),
+          'plain ico',
+          'aria-label="Move ' + label + ' ' + dir + '" title="Move ' + dir + '"',
+        );
+      return (
+        '<div class="column-line" data-column="' +
+        key +
+        '">' +
+        check('show-' + key, label, visible.includes(key)) +
+        move('up') +
+        move('down') +
+        '</div>'
+      );
+    })
+    .join('');
+}
+function chooseColumns() {
+  const n = selected(),
+    labels = columnLabels(n);
+  dialog(
+    'columns',
+    'Columns · ' + n.name,
+    '<div id="column-list">' +
+      columnList(labels, visibleColumns(n, labels)) +
+      '</div>' +
+      '<div class="flex">' +
+      act('reset-columns', 'Restore defaults', 'plain') +
+      '</div>',
+    'Apply',
+  );
+}
+async function applyColumns(n) {
+  const visible = [...el('column-list').children]
+    .filter((line) => line.querySelector('input').checked)
+    .map((line) => line.dataset.column);
+  if (!visible.length) throw Error('Choose at least one column.');
+  const labels = columnLabels(n);
+  if (visible.join() === visibleColumns(n, labels).join()) {
+    close();
+    return;
+  }
+  const columns = { ...ws.columns, [n.id]: visible };
+  if (visible.join() === defaultColumns(labels).join()) delete columns[n.id];
+  const value = await rpc('workspace_apply', { revision, workspace: { ...ws, columns } });
+  close();
+  if (value.revision < revision) return;
+  // Only the view changed. Keep the scroll position, expanded packet and composer.
+  ws = value.workspace;
+  revision = value.revision;
+  dirty = true;
+  state(value);
+  tree();
+  log(following);
+}
+// Event.data is canonical spaced hex. Keep a one-character cell per byte,
+// including spaces, and wrap contiguous placeholder runs in one element.
+function asciiData(hex) {
+  let text = '';
+  for (let i = 0; i < hex.length; i += 3) text += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+  return esc(text).replace(
+    /[^\x20-\x7e]+/g,
+    (run) => '<span class="nonprint">' + '.'.repeat(run.length) + '</span>',
+  );
+}
+function trafficCell(key, e, source, noticeColumn) {
+  const notice = e.dir === 'ERR' || e.dir === 'INFO';
+  switch (key) {
+    case 'time':
+      return '<td class="time">' + stamp(e.time) + '</td>';
+    case 'dir':
+      return '<td class="' + e.dir.toLowerCase() + '"><b>' + e.dir + '</b></td>';
+    case 'layer': {
+      const name = esc(source?.name ?? e.id);
+      return '<td class="label" title="' + name + '">' + name + '</td>';
+    }
+    case 'id':
+      return '<td>' + esc(e.can || (source?.type === 'UDS' ? e.data.slice(0, 2) : '')) + '</td>';
+    case 'service': {
+      const service = notice ? '' : udsName(e);
+      const desc =
+        esc(service) +
+        (service && e.note && !['positive', 'negative'].includes(e.note) ? ' · ' + esc(e.note) : '');
+      return (
+        '<td title="' +
+        desc +
+        '" class="label ' +
+        (service.startsWith('NRC') ? 'err' : '') +
+        '">' +
+        desc +
+        '</td>'
+      );
+    }
+    case 'bytes':
+      return '<td class="num">' + len(e.data) + '</td>';
+    case 'hex':
+    case 'ascii':
+      if (notice)
+        return (
+          '<td class="' + e.dir.toLowerCase() + '">' + (key === noticeColumn ? esc(e.note) : '') + '</td>'
+        );
+      return key === 'hex'
+        ? '<td class="data">' + esc(e.data) + '</td>'
+        : '<td class="ascii">' + asciiData(e.data) + '</td>';
+  }
+}
+function log(follow = false, scrollY = box.scrollTop) {
+  const box = q('log'),
+    x = box.scrollLeft,
+    y = scrollY,
+    n = selected();
+  if (!n.id) {
+    box.innerHTML =
+      '<div class="empty"><h2>Start a workspace</h2><span class="small">Connect an interface or open a saved configuration.</span><div class="flex">' +
+      act('add', 'Add interface', 'accent') +
+      act('load', 'Open .ctcfg') +
+      act('demo', 'Open virtual bench') +
+      '</div></div>';
+    q('count').textContent = 'No interfaces';
+    return;
+  }
+  const events = rows;
+  const labels = columnLabels(n);
+  const columns = visibleColumns(n, labels);
+  const count = columns.length + 1;
+  const noticeColumn = columns.find((key) => key === 'hex' || key === 'ascii');
+  let html =
+    '<table aria-label="Traffic"><thead><tr><th class="gutter" aria-label="Expand"></th>' +
+    columns
+      .map(
+        (key) =>
+          '<th data-column="' +
+          key +
+          '">' +
+          (key === 'time'
+            ? act(
+                'time',
+                'Time ' + (ws.clock === 'micro' ? '(µs/min)' : '(µs)'),
+                'plain mutebtn',
+                'title="Switch timestamp format"',
+              )
+            : labels[key]) +
+          '</th>',
+      )
+      .join('') +
+    '</tr></thead><tbody>' +
+    spacer(start, count);
+  const arrows = [icon('expand'), icon('collapse')];
+  for (const e of events) {
+    const source = node(e.id),
+      open = e.seq === expanded?.event.seq;
+    html +=
+      '<tr data-row="' +
+      e.seq +
+      '" tabindex="0" aria-expanded="' +
+      open +
+      '" class="' +
+      (open ? 'expanded' : '') +
+      '"><td class="gutter"><span class="chev">' +
+      arrows[+open] +
+      '</span></td>';
+    if (!noticeColumn && (e.dir === 'ERR' || e.dir === 'INFO')) {
+      html +=
+        '<td colspan="' + columns.length + '" class="' + e.dir.toLowerCase() + '">' + esc(e.note) + '</td>';
+    } else {
+      for (const key of columns) html += trafficCell(key, e, source, noticeColumn);
+    }
+    html += '</tr>';
+    if (open)
+      html +=
+        '<tr class="detail"><td colspan="' +
+        count +
+        '"><div class="wrap"><b>Payload · ' +
+        len(e.data) +
+        ' bytes ' +
+        (e.fd ? '· FD ' : '') +
+        (e.brs ? 'BRS ' : '') +
+        (e.rtr ? 'RTR' : '') +
+        '</b><span>' +
+        esc(e.data) +
+        '</span>' +
+        (expanded.frames.length
+          ? '<b>Frames · ' +
+            expanded.frames.length +
+            '</b>' +
+            expanded.frames
+              .map((f) =>
+                f
+                  ? '<div class="frame"><span>' +
+                    stamp(f.time) +
+                    '</span><b class="' +
+                    f.dir.toLowerCase() +
+                    '">' +
+                    f.dir +
+                    '</b><span>' +
+                    esc(f.can) +
+                    '</span><span>' +
+                    esc(f.data) +
+                    '</span></div>'
+                  : '<span>Frame expired</span>',
+              )
+              .join('')
+          : '') +
+        '</div></td></tr>';
+  }
+  box.innerHTML =
+    html +
+    spacer(total - start - rows.length, count) +
+    '</tbody></table>' +
+    (events.length
+      ? ''
+      : '<div class="edit small">' + esc(connection(n)?.error || 'No captured traffic.') + '</div>');
+  box.scrollTop = follow ? box.scrollHeight : y;
+  box.scrollLeft = x;
+  counts();
+  q('clock').textContent = ws.clock === 'micro' ? 'hh:mm:micros' : 'hh:mm:ss.ffffff';
+}
+async function expand(row) {
+  const seq = +row.dataset.row;
+  const g = generation;
+  const detailData = expanded?.event.seq === seq ? null : await rpc('trace_inspect', { seq });
+  if (g !== generation) return;
+  expanded = detailData;
+  following = false;
+  log();
+  const box = q('log'),
+    detail = box.querySelector('.detail');
+  if (detail) {
+    box.scrollLeft = 0;
+    const rect = detail.getBoundingClientRect(),
+      area = box.getBoundingClientRect();
+    if (rect.bottom > area.bottom)
+      box.scrollTop += Math.min(rect.bottom - area.bottom, rect.top - area.top - 56);
+  }
+}
+function draft() {
+  const n = selected();
+  const virtual = root(n)?.device?.startsWith('virtual-');
+  return (drafts[n.id] ??= {
+    sid: '22',
+    manual: '22 69 6A',
+    values: {},
+    data: !virtual
+      ? ''
+      : n.type === 'CAN'
+        ? '03 22 69 6A CC CC CC CC'
+        : n.type === 'UART'
+          ? '04 22 69 6A 00'
+          : '22 69 6A',
+    can: ws.nodes.find((t) => t.parent === n.id && t.tx)?.tx || (virtual ? '18DA10F9' : ''),
+    index: -1,
+  });
+}
+function defs(s) {
+  return (
+    find(s)
+      ?.slice(2)
+      .map((f) => f.split(':')) || []
+  );
+}
+function build() {
+  const d = draft();
+  if (d.sid === 'raw') return asHex(d.manual);
+  const pieces = defs(d.sid).map(([name, def, rule], i) => {
+    const text = d.values[d.sid + '_' + i] ?? def;
+    let h;
+    try {
+      h = asHex(text, rule === '?');
+    } catch {
+      throw Error(name + ' requires complete hex bytes.');
+    }
+    if (rule === 'd' && len(h) % 2) throw Error('Each DID must contain two bytes.');
+    if (Number(rule) && len(h) !== Number(rule)) throw Error(name + ' requires ' + rule + ' byte(s).');
+    return h;
+  });
+  if (['23', '34', '35', '3D'].includes(d.sid)) {
+    let idx = ['34', '35'].includes(d.sid) ? 1 : 0,
+      f = parseInt(pieces[idx], 16);
+    if ((f & 15) !== len(pieces[idx + 1]) || f >> 4 !== len(pieces[idx + 2]))
+      throw Error('Address and size lengths must match Format.');
+    if (d.sid === '3D' && parseInt(clean(pieces[2]), 16) !== len(pieces[3]))
+      throw Error('Size must match data length.');
+  }
+  return [d.sid, ...pieces].filter(Boolean).join(' ');
+}
+function fields() {
+  const d = draft();
+  return { service: d.sid, fields: defs(d.sid).map(([, def], i) => d.values[d.sid + '_' + i] ?? def) };
+}
+let previewKey = 0;
+async function preview() {
+  const target = el('preview'),
+    key = ++previewKey;
+  if (!target) return;
+  try {
+    const data = draft().sid === 'raw' ? asHex(draft().manual) : (await rpc('encode', fields())).data;
+    if (key !== previewKey) return;
+    target.textContent = data;
+    target.className = 'mono tx';
+  } catch (e) {
+    if (key === previewKey) {
+      target.textContent = e.message;
+      target.className = 'err';
+    }
+  }
+}
+function editor() {
+  const n = selected(),
+    box = q('send');
+  if (n.sources) {
+    box.innerHTML = '';
+    return;
+  }
+  const d = draft(),
+    uds = n.type === 'UDS',
+    can = n.type === 'CAN',
+    label = uds ? 'Send request' : can ? 'Send frame' : n.type === 'UART' ? 'Send bytes' : 'Send message';
+  let s =
+    '<div class="tabs">' +
+    (uds
+      ? act('sendtab', 'Send', tab === 'send' ? 'selected' : '') +
+        act('tester', 'Tester present', tab === 'tester' ? 'selected' : '') +
+        '<div id="tpstate" class="right flex"></div>'
+      : '<b style="padding:7px 0">' + label + '</b>') +
+    '</div><div class="edit">';
+  if (!uds) {
+    s +=
+      '<div class="fields">' +
+      (can ? field('CAN ID (hex)', 'canid', d.can, 'short', 'maxlength="10"') : '') +
+      field(can ? 'CAN data (hex)' : 'Data (hex)', 'rawdata', d.data, 'fill') +
+      act('send', 'Send', 'accent') +
+      '</div>';
+  } else if (tab === 'tester') {
+    s +=
+      '<div class="fields">' +
+      field('Message (hex)', 'keepmsg', n.message, 'fill') +
+      field('Interval (ms)', 'interval', n.interval, 'short', num) +
+      act('start', channel(n)?.remaining_ms != null ? 'Restart' : 'Start', 'accent') +
+      '</div><div class="small">Sends the exact bytes entered. Use 3E 00 for a response or 3E 80 to suppress it.</div>';
+  } else {
+    const count = defs(d.sid).length || 1;
+    s +=
+      '<div class="args ' +
+      (count > 2 ? 'many' : '') +
+      '"><label class="service">Service<select id="service">' +
+      opt('raw', 'Manual entry', d.sid) +
+      sidList.map((a) => opt(a[0], a[0] + '  ' + a[1], d.sid)).join('') +
+      '</select></label>';
+    s +=
+      d.sid === 'raw'
+        ? field('Request (hex)', 'manual', d.manual, 'fill')
+        : '<div class="argfields" style="--count:' +
+          count +
+          '">' +
+          defs(d.sid)
+            .map(([name, def, rule], i) =>
+              field(name + ' (hex)', 'arg' + i, d.values[d.sid + '_' + i] ?? def, 'field'),
+            )
+            .join('') +
+          '</div>';
+    s +=
+      '</div><div class="flex"><span class="small">PDU</span><span class="grow mono" id="preview" style="overflow-wrap:anywhere"></span>' +
+      act('send', label, 'accent') +
+      '</div><div class="tline small"><label class="fieldrow">no_response_timeout_ms <input class="shortnum" id="noresp" value="' +
+      n.no_response_timeout_ms +
+      '" ' +
+      num +
+      '></label><label class="fieldrow">timeout_ms <input class="shortnum" id="total" value="' +
+      n.timeout_ms +
+      '" ' +
+      num +
+      '></label></div>';
+  }
+  box.innerHTML = s + '</div>';
+  preview();
+  updateTimer();
+  if (passive(n))
+    box.querySelectorAll('[data-do="send"],[data-do="start"]').forEach((b) => (b.disabled = true));
+}
+function updateTimer() {
+  const n = selected(),
+    ch = channel(n),
+    target = el('tpstate'),
+    link = connection(n);
+  if (target) {
+    if (ch?.remaining_ms == null) target.innerHTML = '';
+    else {
+      if (!el('remaining'))
+        target.innerHTML =
+          '<span class="badge">Tester present <b class="mono" id="remaining"></b></span>' +
+          act('stop', 'Stop', 'plain err');
+      el('remaining').textContent =
+        ch.remaining_ms === 0 && ch.busy ? 'Waiting' : (ch.remaining_ms / 1000).toFixed(1) + ' s';
+    }
+  }
+  const send = q('send').querySelector('[data-do=send]');
+  if (send) send.disabled = !active(n) || !!ch?.busy;
+  const start = q('send').querySelector('[data-do=start]');
+  if (start) start.disabled = !active(n);
+  const virtual = root(n)?.device?.startsWith('virtual-');
+  el('connection').classList.toggle('err', !!link?.error);
+  el('connection').textContent = n.sources
+    ? ''
+    : (virtual ? 'Virtual · ' : '') +
+      (link?.recovering
+        ? 'Recovering · ' + link.error
+        : link?.error ||
+          (!link?.connected
+            ? 'Disconnected'
+            : passive(n)
+              ? 'Passive · TX disabled'
+              : ch?.request
+                ? 'Waiting for reply'
+                : 'Connected'));
+}
+function render() {
+  tree();
+  heading();
+  generation++;
+  rows = [];
+  start = total = pageSeq = 0;
+  expanded = null;
+  following = true;
+  log(true);
+  editor();
+  requestPage();
+  updateTimer();
+}
+function select(id) {
+  selection = id;
+  expanded = null;
+  tab = 'send';
+  q('log').scrollLeft = 0;
+  render();
+  status(selected().sources ? 'Merged by timestamp' : 'Ready');
+}
+function int(id) {
+  const value = Number(el(id).value);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 3600000)
+    throw Error('Enter a positive whole number of milliseconds.');
+  return value;
+}
+// Preserve focus when a timer field loses focus to a sibling or the Send button.
+// Serialize edits with subsequent sends so a fast click can't reuse old settings.
+let timingQueue = Promise.resolve();
+function timing() {
+  const n = selected();
+  if (n.type !== 'UDS') return timingQueue;
+  const change = el('noresp')
+    ? { no_response_timeout_ms: int('noresp'), timeout_ms: int('total') }
+    : { message: asHex(el('keepmsg').value), interval: int('interval') };
+  timingQueue = timingQueue
+    .catch(() => {})
+    .then(async () => {
+      const current = node(n.id);
+      if (!current || !Object.keys(change).some((k) => current[k] !== change[k])) return;
+      const workspace = structuredClone(ws);
+      Object.assign(
+        workspace.nodes.find((a) => a.id === n.id),
+        change,
+      );
+      const value = await rpc('workspace_apply', { revision, workspace });
+      if (value.revision < revision) return;
+      ws = value.workspace;
+      revision = value.revision;
+      dirty = true;
+      state(value);
+      tree();
+    });
+  return timingQueue;
+}
+let sending = false;
+async function send(keep) {
+  const n = selected(),
+    d = draft();
+  if (n.sources || sending) return;
+  requireActive(n);
+  if (!active(n)) throw Error('Connect the interface first.');
+  sending = true;
+  try {
+    if (n.type === 'UDS') await timing();
+    if (selection !== n.id) throw Error('Target changed. Request cancelled.');
+    const can = n.type === 'CAN',
+      uds = n.type === 'UDS';
+    const args = uds
+      ? d.sid === 'raw'
+        ? { data: asHex(d.manual) }
+        : fields()
+      : { data: asHex(d.data, can), can_id: can ? address(d.can) : '' };
+    const result = await rpc('send', { ...args, layer: n.id, revision });
+    if (!uds) {
+      const list = (history[n.id] ??= []);
+      if (list[0]?.data !== args.data || list[0]?.can !== args.can_id)
+        list.unshift({ can: args.can_id, data: args.data });
+      list.length = Math.min(list.length, 100);
+      d.index = -1;
+      if (!keep && selection === n.id && clean(d.data) === clean(args.data)) {
+        d.data = '';
+        el('rawdata').value = '';
+        if (can) {
+          d.can = '';
+          el('canid').value = '';
+        }
+      }
+    }
+    if (!following) latest();
+    status(
+      result.request ? 'Request ' + result.request + ' accepted' : 'Queued ' + len(result.data) + ' bytes',
+    );
+  } finally {
+    sending = false;
+  }
+}
+function recall(diff) {
+  const d = draft(),
+    list = history[selection] || [];
+  if (!list.length) return;
+  if (d.index === -1) d.before = { can: d.can, data: d.data };
+  d.index = Math.max(-1, Math.min(list.length - 1, d.index + diff));
+  Object.assign(d, d.index === -1 ? d.before : list[d.index]);
+  if (el('canid')) el('canid').value = d.can;
+  el('rawdata').value = d.data;
+}
+function duplicate(row) {
+  const e = rows.find((x) => x.seq === Number(row.dataset.row));
+  if (!e || !['TX', 'RX'].includes(e.dir) || !node(e.id)) return;
+  if (selection !== e.id) select(e.id);
+  const n = selected(),
+    d = draft();
+  tab = 'send';
+  if (n.type === 'UDS') {
+    d.manual = e.data;
+    d.sid = 'raw';
+    const sid = e.data.slice(0, 2),
+      args = e.data.split(' ').slice(1);
+    if (e.dir === 'TX' && find(sid)) {
+      const parts = defs(sid),
+        values = [];
+      for (const [name, def, rule] of parts) {
+        const take = Number(rule) || args.length;
+        values.push(args.splice(0, take).join(' '));
+      }
+      if (!args.length) {
+        const orig = d.values;
+        d.values = { ...orig };
+        d.sid = sid;
+        values.forEach((v, i) => (d.values[sid + '_' + i] = v));
+        try {
+          if (build() !== e.data) throw Error();
+        } catch {
+          d.sid = 'raw';
+          d.values = orig;
+        }
+      }
+    }
+  } else {
+    d.data = e.data;
+    d.index = -1;
+    if (n.type === 'CAN') d.can = e.can;
+  }
+  editor();
+  (el('rawdata') || el('manual') || el('arg0'))?.focus({ preventScroll: true });
+  status('Copied to Send' + (passive(n) ? ' · TX disabled' : ''));
+}
+
+function close() {
+  modal = '';
+  q('popup').innerHTML = '';
+  r.querySelector('.work').inert = false;
+  r.querySelector('.toolbar').inert = false;
+}
+function dialog(key, title, content, submit) {
+  modal = key;
+  r.querySelector('.work').inert = true;
+  r.querySelector('.toolbar').inert = true;
+  q('popup').innerHTML =
+    '<div class="veil"><div class="dialog ' +
+    (key === 'filters' ? 'wide' : '') +
+    '" role="dialog" aria-modal="true" aria-label="' +
+    esc(title) +
+    '"><div class="heading flex"><b>' +
+    esc(title) +
+    '</b>' +
+    act('close', icon('close'), 'right plain', 'aria-label="Close"') +
+    '</div><div class="edit">' +
+    content +
+    '<span class="err" id="dialogerr" role="alert"></span><div class="flex bottom">' +
+    act('close', submit ? 'Cancel' : 'Close', 'right') +
+    (submit ? act('apply', submit, 'accent') : '') +
+    '</div></div></div></div>';
+  q('popup').querySelector('input,select')?.focus({ preventScroll: true });
+}
+const nameField = (v) => field('Name', 'custom', v, '', 'maxlength="48"');
+const check = (id, label, value = false) =>
+  '<label class="check"><input type="checkbox" id="' +
+  id +
+  '" ' +
+  (value ? 'checked' : '') +
+  '>' +
+  label +
+  '</label>';
+function rates(n) {
+  return (
+    field(
+      n.type === 'UART' ? 'Baud rate (8N1)' : 'Bit rate (bit/s)',
+      'rate',
+      n.rate,
+      '',
+      'type="number" min="1"',
+    ) +
+    (n.device?.startsWith('j2534:')
+      ? '<span class="small">Classic CAN · No hardware listen-only mode</span>'
+      : n.type === 'CAN'
+        ? check('fd', 'CAN FD', n.fd) +
+          field('Data rate (bit/s)', 'datarate', n.data_rate || 2000000, '', 'type="number" min="1"')
+        : '')
+  );
+}
+let devices = [];
+async function addInterface() {
+  const info = await rpc('interfaces');
+  devices = info.devices.filter((i) => !ws.nodes.some((n) => n.device === i.id));
+  for (const [type, prefix] of [
+    ['CAN', 'virtual-can'],
+    ['UART', 'virtual-uart'],
+  ]) {
+    let idx = 1;
+    while (ws.nodes.some((n) => n.device === prefix + ':' + idx)) idx++;
+    devices.push({ type, id: prefix + ':' + idx, label: 'Virtual ' + type + ' ' + idx });
+  }
+  dialog(
+    'add',
+    'Add interface',
+    '<label>Device<select id="newdev">' +
+      devices.map((d) => opt(d.id, d.label, devices[0].id)).join('') +
+      '</select></label>' +
+      nameField('') +
+      '<div id="newopts" class="stack"></div>' +
+      check('monitor', 'Passive') +
+      info.errors.map((e) => '<span class="err">' + esc(e) + '</span>').join(''),
+    'Add',
+  );
+  addOptions();
+}
+function addOptions() {
+  const dev = devices.find((d) => d.id === el('newdev').value);
+  el('custom').value = (dev.name || dev.id).slice(0, 48);
+  el('monitor').disabled = dev.listen_only === false;
+  if (el('monitor').disabled) el('monitor').checked = false;
+  el('newopts').innerHTML = rates({
+    device: dev.id,
+    type: dev.type,
+    rate: dev.type === 'CAN' ? 500000 : 115200,
+  });
+}
+function addresses(n, bus) {
+  return (
+    '<label>CAN frame format<select id="isofmt">' +
+    opt('classic', 'Classic CAN · 8 bytes', n.fd ? 'fd' : 'classic') +
+    '<option value="fd" ' +
+    (n.fd ? 'selected ' : '') +
+    (bus.fd ? '' : 'disabled') +
+    '>CAN FD · 64 bytes, BRS' +
+    (bus.fd ? '' : ' (requires FD interface)') +
+    '</option></select></label>' +
+    '<div class="fields">' +
+    field('TX CAN ID', 'tx', n.tx, 'fill') +
+    field('RX CAN ID', 'rx', n.rx, 'fill') +
+    '</div><span class="small">Use 1–3 hex digits for standard IDs and 4–8 for extended IDs.</span>'
+  );
+}
+const childKind = (type) => (type === 'CAN' ? 'ISO-TP' : type === 'UART' ? 'COBS' : 'UDS');
+function addChild() {
+  const type = childKind(selected().type);
+  dialog(
+    'child',
+    'Add ' + type,
+    nameField(type) +
+      (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, selected()) : '') +
+      check('monitor', 'Passive'),
+    'Add',
+  );
+}
+function config() {
+  const n = selected();
+  let s = nameField(n.name);
+  if (!n.parent) {
+    s += field('Interface', 'device', n.device) + rates(n);
+    if (n.type === 'CAN') {
+      const value = n.filters === null ? 'all' : n.filters.length ? 'custom' : 'none';
+      s +=
+        '<label>Raw CAN subscription<select id="filtermode">' +
+        opt('all', 'All standard and extended IDs', value) +
+        opt('none', 'Transport subscriptions only', value) +
+        opt('custom', 'Custom filters', value) +
+        '</select></label><label id="filterbox" style="display:' +
+        (value === 'custom' ? 'flex' : 'none') +
+        '">ID and mask pairs (hex), one per line<textarea id="pairs" spellcheck="false" placeholder="7E0 7F0">' +
+        esc((n.filters || []).map((f) => f.id + ' ' + f.mask).join('\n')) +
+        '</textarea></label>';
+    }
+    s +=
+      '<span class="small">Changing physical settings disconnects this interface. Reconnect to apply them.</span>';
+  } else {
+    s +=
+      '<label>Parent layer<select id="parent">' +
+      ws.nodes
+        .filter((p) => validParent(n, p))
+        .map((p) => opt(p.id, p.name, n.parent))
+        .join('') +
+      '</select></label>';
+    if (n.type === 'ISO-TP') s += addresses(n, node(n.parent));
+    if (n.type === 'UDS')
+      s +=
+        field('no_response_timeout_ms', 'noms', n.no_response_timeout_ms, '', num) +
+        field('timeout_ms', 'maxms', n.timeout_ms, '', num) +
+        field('Tester present message (hex)', 'keepcfg', n.message) +
+        field('Interval (ms)', 'every', n.interval, '', num);
+  }
+  dialog('config', 'Configure ' + n.type, s, 'Apply');
+}
+async function filters() {
+  const bus = root(selected()),
+    manager = await rpc('filters', { layer: bus.id, revision });
+  function table(rows, head) {
+    return (
+      '<table class="filter"><thead><tr><th>' +
+      head +
+      '</th><th>Format</th><th>ID</th><th>Mask</th><th>Matches</th></tr></thead><tbody>' +
+      rows.join('') +
+      '</tbody></table>'
+    );
+  }
+  const row = (label, f) =>
+    '<tr><td>' +
+    label +
+    '</td>' +
+    (f
+      ? '<td>' +
+        f.format +
+        '</td><td class="mono">' +
+        f.id +
+        '</td><td class="mono">' +
+        f.mask +
+        '</td><td>' +
+        (parseInt(f.mask, 16) === 0
+          ? 'All IDs'
+          : parseInt(f.mask, 16) === (f.format === '11-bit' ? 2047 : 536870911)
+            ? 'Exact'
+            : 'Masked') +
+        '</td>'
+      : '<td colspan="4" class="muted">No filters</td>') +
+    '</tr>';
+  const stores = manager.stores.flatMap((s) => {
+    const n = node(s.layer),
+      owner =
+        badge(n) +
+        ' ' +
+        esc(n.name) +
+        ' <small>' +
+        s.filters.length +
+        ' / ' +
+        manager.filter_capacity +
+        '</small>';
+    const entries = s.filters.length ? s.filters.map((f, i) => row(i ? '' : owner, f)) : [row(owner, null)];
+    return entries.concat(
+      s.inherited_by.map(
+        (id) =>
+          '<tr><td>' +
+          badge(node(id)) +
+          ' ' +
+          esc(node(id).name) +
+          '</td><td colspan="4" class="muted">Uses ' +
+          esc(n.name) +
+          ' · no separate CAN store</td></tr>',
+      ),
+    );
+  });
+  const counts = manager.stores.reduce((count, s) => count + s.filters.length, 0);
+  const summary =
+    '<div class="flex"><b class="' +
+    (manager.applied ? 'live' : 'muted') +
+    '">' +
+    (manager.applied ? 'Applied' : 'Offline preview') +
+    '</b><span>' +
+    manager.stores.length +
+    ' / ' +
+    manager.store_capacity +
+    ' stores</span><span class="right">' +
+    counts +
+    ' subscriptions → ' +
+    manager.combined.length +
+    ' combined filters</span></div>';
+  const combined = manager.combined.map((f, i) => row('Filter ' + (i + 1), f));
+  dialog(
+    'filters',
+    'CanFilterManager · ' + bus.name,
+    summary +
+      table(combined.length ? combined : [row('Backend', null)], 'Combined') +
+      '<b>CanFilterStore by layer</b>' +
+      table(stores, 'Layer') +
+      '<div class="small">A set mask bit must match. Broader filters cover narrower subscriptions. Raw CAN subscriptions are editable under Configure.</div>' +
+      act('editfilters', 'Configure ' + esc(bus.name) + '…'),
+    '',
+  );
+}
+function logger(edit) {
+  const n = edit
+    ? selected()
+    : { name: 'Logger ' + (ws.logs.length + 1), sources: [node(selection)?.id || ws.nodes[0].id] };
+  function part(i, depth = 0) {
+    return (
+      '<label class="check" style="margin-left:' +
+      depth * 17 +
+      'px"><input type="checkbox" name="source" value="' +
+      i.id +
+      '" ' +
+      (n.sources.includes(i.id) ? 'checked' : '') +
+      '>' +
+      esc(i.name) +
+      '<small>' +
+      i.type +
+      '</small></label>' +
+      ws.nodes
+        .filter((p) => p.parent === i.id)
+        .map((p) => part(p, depth + 1))
+        .join('')
+    );
+  }
+  dialog(
+    edit ? 'editlog' : 'logger',
+    edit ? 'Log sources' : 'New log window',
+    nameField(n.name) +
+      '<div class="stack"><b>Include layers</b>' +
+      ws.nodes
+        .filter((i) => !i.parent)
+        .map((i) => part(i))
+        .join('') +
+      '</div>' +
+      (edit ? act('remove', 'Close log window', 'plain err') : ''),
+    edit ? 'Apply' : 'Open',
+  );
+}
+const branch = (id) => [id, ...ws.nodes.filter((n) => n.parent === id).flatMap((n) => branch(n.id))];
+const uid = () => 'n' + crypto.getRandomValues(new Uint32Array(3)).join('');
+function remove() {
+  const n = selected(),
+    kids = branch(n.id).slice(1);
+  dialog(
+    'delete',
+    'Remove ' + n.name + '?',
+    kids.length
+      ? '<span>Also removes ' +
+          kids.map((id) => esc(node(id).name)).join(', ') +
+          ' and any logs left without sources.</span>'
+      : '<span>Remove from this workspace?</span>',
+    'Remove',
+  );
+}
+async function apply() {
+  const n = selected(),
+    name = el('custom')?.value.trim();
+  if (el('custom') && !name) throw Error('Enter a name.');
+  if (modal === 'columns') return applyColumns(n);
+  if (modal === 'delete') {
+    const gone = branch(n.id);
+    await commit((w) => {
+      w.nodes = w.nodes.filter((a) => !gone.includes(a.id));
+      for (const l of w.logs) l.sources = l.sources.filter((i) => !gone.includes(i));
+      w.logs = w.logs.filter((l) => l.sources.length);
+    }, '');
+    status('Removed ' + n.name);
+    return;
+  }
+  if (modal === 'logger' || modal === 'editlog') {
+    const sources = [...r.querySelectorAll('[name=source]:checked')].map((a) => a.value);
+    if (!sources.length) throw Error('Select at least one layer.');
+    const id = modal === 'logger' ? uid() : n.id;
+    await commit((w) => {
+      w.logs = w.logs.filter((l) => l.id !== id).concat({ id, name, sources });
+    }, id);
+    return;
+  }
+  if (modal === 'child') {
+    const id = uid(),
+      type = childKind(n.type);
+    const layer = { id, type, name, parent: n.id, passive: el('monitor').checked };
+    if (el('tx'))
+      Object.assign(layer, {
+        tx: address(el('tx').value),
+        rx: address(el('rx').value),
+        fd: el('isofmt').value === 'fd',
+      });
+    await commit((w) => w.nodes.push(layer), id);
+    return;
+  }
+  const cfg = { name };
+  if (el('rate')) {
+    cfg.rate = +el('rate').value;
+    if (!Number.isSafeInteger(cfg.rate) || cfg.rate < 1) throw Error('Enter a positive bit rate.');
+    if (el('fd')) {
+      cfg.fd = el('fd').checked;
+      cfg.data_rate = +el('datarate').value;
+    }
+  }
+  if (modal === 'add') {
+    const dev = devices.find((i) => i.id === el('newdev').value),
+      id = uid();
+    Object.assign(cfg, { device: dev.id, type: dev.type, id, passive: el('monitor').checked });
+    await commit((w) => w.nodes.push(cfg), id);
+    status('Added ' + name + '. Connect when ready.');
+    return;
+  }
+  if (el('parent')) cfg.parent = el('parent').value;
+  if (el('device')) cfg.device = el('device').value.trim();
+  if (el('tx')) {
+    cfg.fd = el('isofmt').value === 'fd';
+    cfg.tx = address(el('tx').value);
+    cfg.rx = address(el('rx').value);
+  }
+  if (el('noms'))
+    Object.assign(cfg, {
+      no_response_timeout_ms: int('noms'),
+      timeout_ms: int('maxms'),
+      message: asHex(el('keepcfg').value),
+      interval: int('every'),
+    });
+  if (el('filtermode')) {
+    const policy = el('filtermode').value;
+    cfg.filters =
+      policy === 'all'
+        ? null
+        : policy === 'none'
+          ? []
+          : el('pairs')
+              .value.trim()
+              .split(/\r?\n/)
+              .map((line) => {
+                const parts = line.trim().split(/\s+/);
+                if (parts.length !== 2) throw Error('Supply ID and mask on each line.');
+                return { id: address(parts[0]), mask: address(parts[1]) };
+              });
+  }
+  await editLayer(n.id, cfg);
+}
+function editLayer(id, cfg) {
+  return commit((w) =>
+    Object.assign(
+      w.nodes.find((n) => n.id === id),
+      cfg,
+    ),
+  );
+}
+async function timer(enabled) {
+  const id = selection;
+  if (enabled) await timing();
+  if (selection !== id) throw Error('Target changed. Timer update cancelled.');
+  const result = await rpc('tester_present', { revision, layer: selection, enabled });
+  state(result);
+  editor();
+  status('Tester present ' + (enabled ? 'running' : 'stopped'));
+}
+async function action(a, b, e) {
+  await timingQueue.catch(() => {});
+  const n = selected();
+  switch (a) {
+    case 'view':
+      select(b.dataset.id);
+      break;
+    case 'add':
+      await addInterface();
+      break;
+    case 'transport':
+    case 'diagnostic':
+      addChild();
+      break;
+    case 'delete':
+      remove();
+      break;
+    case 'columns':
+      chooseColumns();
+      break;
+    case 'reset-columns': {
+      const labels = columnLabels(n);
+      el('column-list').innerHTML = columnList(labels, defaultColumns(labels));
+      break;
+    }
+    case 'move-up':
+    case 'move-down': {
+      const line = b.closest('.column-line');
+      if (a === 'move-up') line.previousElementSibling?.before(line);
+      else line.nextElementSibling?.after(line);
+      b.focus({ preventScroll: true });
+      break;
+    }
+    case 'config':
+      config();
+      break;
+    case 'filters':
+      await filters();
+      break;
+    case 'editfilters':
+      close();
+      select(root(n).id);
+      config();
+      break;
+    case 'save_log':
+    case 'load_log':
+    case 'export_can':
+    case 'save':
+    case 'load':
+    case 'demo':
+      await changeFile(a);
+      break;
+    case 'close':
+      close();
+      break;
+    case 'apply':
+      await apply();
+      break;
+    case 'logger':
+      logger(false);
+      break;
+    case 'editlog':
+      logger(true);
+      break;
+    case 'remove':
+      await commit((w) => (w.logs = w.logs.filter((l) => l.id !== n.id)), '');
+      break;
+    case 'time':
+      await commit((w) => (w.clock = w.clock === 'micro' ? 'full' : 'micro'));
+      break;
+    case 'latest':
+      latest();
+      break;
+    case 'send':
+      await send(e.shiftKey);
+      break;
+    case 'tester':
+      tab = 'tester';
+      editor();
+      break;
+    case 'sendtab':
+      tab = 'send';
+      editor();
+      break;
+    case 'start':
+    case 'stop':
+      await timer(a === 'start');
+      break;
+    case 'connect': {
+      const connected = connection(n)?.connected;
+      const v = await rpc(connected ? 'interface_disconnect' : 'interface_connect', {
+        layer: root(n).id,
+        revision,
+      });
+      state(v);
+      status(connected ? 'Disconnected' : 'Connected');
+      break;
+    }
+  }
+}
+function closeMenus(except) {
+  for (const menu of r.querySelectorAll('.menu[open]')) if (menu !== except) menu.open = false;
+}
+document.addEventListener('click', (e) => closeMenus(e.target.closest('summary')?.parentElement));
+document.addEventListener('focusin', (e) => closeMenus(e.target.closest('.menu')));
+r.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-do]'),
+    row = e.target.closest('[data-row]');
+  if (!b) {
+    if (row && e.target.closest('.chev')) attempt(() => expand(row));
+    return;
+  }
+  attempt(() => action(b.dataset.do, b, e));
+});
+box.addEventListener('contextmenu', (e) => {
+  if (e.target.closest('thead')) {
+    e.preventDefault();
+    attempt(() => action('columns'));
+  }
+});
+r.addEventListener('dblclick', (e) => {
+  const row = e.target.closest('[data-row]');
+  if (row && !e.target.closest('.chev')) {
+    e.preventDefault();
+    attempt(() => duplicate(row));
+  }
+});
+r.addEventListener('input', (e) => {
+  const id = e.target.id,
+    val = e.target.value;
+  if (modal) return;
+  const d = draft();
+  if (id === 'rawdata' || id === 'canid') {
+    d[id === 'rawdata' ? 'data' : 'can'] = val;
+    d.index = -1;
+  }
+  if (id === 'manual') d.manual = val;
+  if (id.startsWith('arg')) d.values[d.sid + '_' + id.slice(3)] = val;
+  preview();
+});
+r.addEventListener('change', (e) => {
+  const id = e.target.id;
+  if (id === 'newdev') {
+    addOptions();
+    return;
+  }
+  if (id === 'filtermode') el('filterbox').style.display = e.target.value === 'custom' ? 'flex' : 'none';
+  if (id === 'parent' && el('isofmt')) {
+    const fd = node(e.target.value).fd;
+    el('isofmt').options[1].disabled = !fd;
+    el('isofmt').options[1].textContent = 'CAN FD · 64 bytes, BRS' + (fd ? '' : ' (requires FD interface)');
+  }
+  if (id === 'mode')
+    attempt(async () => {
+      try {
+        await editLayer(selection, { passive: e.target.value === 'passive' });
+      } finally {
+        heading();
+      }
+    });
+  if (id === 'service') {
+    draft().sid = e.target.value;
+    editor();
+    el('service').focus({ preventScroll: true });
+  }
+  if (['noresp', 'total', 'keepmsg', 'interval'].includes(id)) attempt(timing);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeMenus();
+  if (e.key === 'Escape' && modal) {
+    close();
+    return;
+  }
+  if (modal) {
+    if (e.key === 'Enter' && e.target.tagName === 'INPUT') {
+      e.preventDefault();
+      attempt(apply);
+    }
+    return;
+  }
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey && ['s', 'o'].includes(key)) {
+    e.preventDefault();
+    closeMenus();
+    attempt(() => changeFile((key === 's' ? 'save' : 'load') + (e.shiftKey ? '_log' : '')));
+    return;
+  }
+  const row = e.target.closest('[data-row]');
+  if (row && e.key === 'Enter') {
+    attempt(() => expand(row));
+    return;
+  }
+  if (e.target.tagName !== 'INPUT') return;
+  const raw = ['rawdata', 'canid'].includes(e.target.id);
+  if (raw && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+    e.preventDefault();
+    recall(e.key === 'ArrowUp' ? 1 : -1);
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (e.repeat && !(raw && e.shiftKey)) return;
+    attempt(() => (tab === 'tester' ? timer(true) : send(e.shiftKey)));
+  }
+});
+const dest = (e) => e.target.closest('[data-id]');
+r.addEventListener('dragstart', (e) => {
+  drag = dest(e)?.dataset.id || '';
+  if (!node(drag)?.parent) {
+    e.preventDefault();
+    return;
+  }
+  e.dataTransfer.setData('text/plain', drag);
+  e.dataTransfer.effectAllowed = 'move';
+});
+r.addEventListener('dragover', (e) => {
+  const b = dest(e);
+  if (b && node(drag) && validParent(node(drag), node(b.dataset.id))) {
+    e.preventDefault();
+    b.classList.add('drop');
+    e.dataTransfer.dropEffect = 'move';
+  }
+});
+r.addEventListener('dragleave', (e) => dest(e)?.classList.remove('drop'));
+r.addEventListener('dragend', () => {
+  drag = '';
+  r.querySelectorAll('.drop').forEach((b) => b.classList.remove('drop'));
+});
+r.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const target = node(dest(e)?.dataset.id),
+    layer = node(drag);
+  if (!layer || !validParent(layer, target)) return;
+  attempt(() => editLayer(layer.id, { parent: target.id }));
+  drag = '';
+});
+el('logo').innerHTML = icons.icon;
+attempt(async () => {
+  sidList = await rpc('services');
+  await sync();
+});

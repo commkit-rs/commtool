@@ -1,0 +1,459 @@
+//! One dynamically configured message channel. The bus owns all physical writes.
+use crate::{
+    Result,
+    config::{Kind, Layer, bytes, can_id},
+    io::Packet,
+    trace::Trace,
+    uds::Exchange,
+};
+use commkit::{Instant, Transport, TxStatus, TxToken};
+use commkit_link_can::CanId;
+use commkit_tp_iso_15765_2::{IsoTpConfig, IsoTpState, IsoTpTransport};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+
+type Iso = IsoTpTransport<4095, 4095>;
+fn iso(tx: CanId, fd: bool) -> Box<Iso> {
+    let mut cfg = if fd {
+        IsoTpConfig::config_init_can_fd()
+    } else {
+        IsoTpConfig::config_init_can()
+    };
+    cfg.tx_id = tx;
+    Box::new(Iso::new(cfg).expect("validated ISO-TP config"))
+}
+fn cobs(bytes: &[u8]) -> Vec<u8> {
+    let mut wire = vec![0; commkit_tp_cobs::encoded_len(bytes) + 1];
+    commkit_tp_cobs::encode(bytes, &mut wire).expect("allocated exact length");
+    wire
+}
+struct CanRoute {
+    tx: CanId,
+    rx: CanId,
+    host: Box<Iso>,
+    reverse: Option<Box<Iso>>,
+    peer: Option<Box<Iso>>,
+    reverse_frames: Vec<u64>,
+    fd: bool,
+}
+#[derive(Default)]
+struct Serial {
+    body: Vec<u8>,
+    discard: bool,
+    queued: Option<Vec<u8>>,
+}
+enum Framing {
+    Iso(CanRoute),
+    Serial(Serial),
+}
+
+pub struct Channel {
+    pub layer: Layer,
+    pub diag: Option<Layer>,
+    pub passive: bool,
+    framing: Framing,
+    virtual_bus: bool,
+    tx: Option<Vec<u8>>,
+    tx_frames: Vec<u64>,
+    rx_frames: Vec<u64>,
+    outstanding: Option<Exchange>,
+    pub timer: Option<u64>,
+    pub results: VecDeque<Value>,
+    responses: VecDeque<(u64, Vec<u8>)>,
+}
+impl Channel {
+    pub fn new(bus: &Layer, layer: Layer, diag: Option<Layer>) -> Result<Self> {
+        let passive = bus.passive || layer.passive;
+        let virtual_bus = bus.device.starts_with("virtual-");
+        let framing = if layer.kind == Kind::Iso {
+            let tx = can_id(&layer.tx)?;
+            let rx = can_id(&layer.rx)?;
+            Framing::Iso(CanRoute {
+                tx,
+                rx,
+                host: iso(tx, layer.fd),
+                reverse: passive.then(|| iso(rx, layer.fd)),
+                peer: (virtual_bus && !passive).then(|| iso(rx, layer.fd)),
+                reverse_frames: vec![],
+                fd: layer.fd,
+            })
+        } else {
+            Framing::Serial(Serial::default())
+        };
+        Ok(Self {
+            layer,
+            diag,
+            passive,
+            framing,
+            virtual_bus,
+            tx: None,
+            tx_frames: vec![],
+            rx_frames: vec![],
+            outstanding: None,
+            timer: None,
+            results: VecDeque::new(),
+            responses: VecDeque::new(),
+        })
+    }
+    pub fn busy(&self) -> bool {
+        self.tx.is_some() || self.outstanding.is_some()
+    }
+    pub fn request(&self) -> Option<u64> {
+        self.outstanding.as_ref().map(|x| x.id)
+    }
+    pub fn tx_timeout(&self) -> u64 {
+        match &self.framing {
+            Framing::Iso(c) => c.host.config().n_a_timeout.as_ticks(),
+            Framing::Serial(_) => 5_000_000,
+        }
+    }
+    pub fn fail_link(&mut self, reason: &str, trace: &mut Trace) {
+        if let Framing::Iso(c) = &mut self.framing {
+            c.host.reset();
+            c.host.take_error();
+            if let Some(reverse) = &mut c.reverse {
+                reverse.reset();
+            }
+            c.reverse_frames.clear();
+        }
+        self.tx = None;
+        self.tx_frames.clear();
+        self.rx_frames.clear();
+        trace.record(&self.layer.id, "ERR", &[], &[], reason, self.request());
+        self.complete("transport_error", &[], Some(reason), trace);
+    }
+    pub fn status(&self, now: u64) -> Value {
+        json!({"id":self.layer.id,"diag":self.diag.as_ref().map(|d|&d.id),"busy":self.busy(),"request":self.request(),"last":self.results.back(),"remaining_ms":self.timer.map(|t|t.saturating_sub(now)/1000)})
+    }
+    pub fn start(&mut self, data: Vec<u8>, exchange: Option<Exchange>) -> Result<()> {
+        if self.passive || exchange.is_some() && self.diag.as_ref().is_none_or(|d| d.passive) {
+            return Err("Passive endpoint".into());
+        }
+        if self.busy() {
+            return Err("Channel busy".into());
+        }
+        if data.is_empty() || data.len() > 4095 {
+            return Err("Expected 1–4095 bytes".into());
+        }
+        match &mut self.framing {
+            Framing::Iso(c) => c.host.write(&data).map_err(|e| format!("ISO-TP: {e:?}"))?,
+            Framing::Serial(s) => s.queued = Some(cobs(&data)),
+        }
+        self.tx_frames.clear();
+        self.tx = Some(data);
+        self.outstanding = exchange;
+        Ok(())
+    }
+    fn finish(&mut self, status: &str, reply: &[u8], trace: &mut Trace) {
+        self.complete(status, reply, None, trace);
+    }
+    fn complete(&mut self, status: &str, reply: &[u8], error: Option<&str>, trace: &mut Trace) {
+        if let Some(ex) = self.outstanding.take() {
+            let mut result = ex.result(status, reply);
+            if let Some(reason) = error {
+                result["error"] = json!(reason);
+                if ex.periodic {
+                    self.timer = None;
+                }
+            }
+            if !matches!(status, "positive" | "negative" | "suppressed") {
+                trace.record(
+                    &self.diag.as_ref().unwrap().id,
+                    "ERR",
+                    reply,
+                    &[],
+                    error.unwrap_or(status),
+                    Some(ex.id),
+                );
+            }
+            self.results.push_back(result);
+            if self.results.len() > 64 {
+                self.results.pop_front();
+            }
+        }
+    }
+    fn tx_completed(&mut self, trace: &mut Trace) {
+        let Some(data) = self.tx.take() else { return };
+        trace.record(
+            &self.layer.id,
+            "TX",
+            &data,
+            &self.tx_frames,
+            "",
+            self.request(),
+        );
+        if let Some(diag) = &self.diag {
+            let note = if self.outstanding.as_ref().is_some_and(|x| x.periodic) {
+                "Periodic"
+            } else {
+                ""
+            };
+            trace.record(&diag.id, "TX", &data, &self.tx_frames, note, self.request());
+            if let Some(ex) = &mut self.outstanding {
+                ex.transmitted(trace.now(), diag)
+            }
+        }
+        self.tx_frames.clear();
+        if self.virtual_bus {
+            self.responses.extend(virtual_replies(&data, trace.now()))
+        }
+    }
+    fn receive(
+        &mut self,
+        data: &[u8],
+        frames: &[u64],
+        reverse: bool,
+        dir: &'static str,
+        trace: &mut Trace,
+    ) {
+        let note = if reverse { "Observed request" } else { "" };
+        trace.record(&self.layer.id, dir, data, frames, note, self.request());
+        if let Some(diag) = &self.diag {
+            let result = if reverse {
+                None
+            } else {
+                self.outstanding.as_mut().and_then(|ex| ex.accept(data))
+            };
+            trace.record(
+                &diag.id,
+                dir,
+                data,
+                frames,
+                result.unwrap_or(note),
+                result.and(self.request()),
+            );
+            if let Some(s) = result
+                && s != "pending"
+            {
+                self.finish(s, data, trace)
+            }
+        }
+    }
+    pub fn poll(&mut self, at: Instant, trace: &mut Trace, next_request: &mut u64) {
+        let now = at.as_ticks();
+        if let Framing::Iso(c) = &mut self.framing {
+            c.host.poll(at);
+            if let Some(r) = &mut c.reverse {
+                r.poll(at);
+                if r.take_error().is_some() {
+                    c.reverse_frames.clear()
+                }
+            }
+            if let Some(e) = c.host.take_error() {
+                trace.error(&self.layer.id, &format!("ISO-TP: {e:?}"));
+                self.rx_frames.clear();
+            }
+            if self.tx.is_some() && matches!(c.host.tx_status(), TxStatus::Failed(_)) {
+                self.tx = None;
+                self.tx_frames.clear();
+                self.finish("transport_error", &[], trace);
+            }
+        }
+        if let Some(s) = self.outstanding.as_ref().and_then(|x| x.expired(now)) {
+            self.finish(s, &[], trace)
+        }
+        if self.timer.is_some_and(|v| v <= now) && !self.busy() {
+            let d = self.diag.as_ref().unwrap();
+            self.timer = Some(now + u64::from(d.interval) * 1000);
+            *next_request += 1;
+            let data = bytes(&d.message).expect("validated timer");
+            if let Err(e) = Exchange::new(*next_request, data.clone(), false, true)
+                .and_then(|ex| self.start(data, Some(ex)))
+            {
+                trace.error(&self.layer.id, &e)
+            }
+        }
+    }
+    pub fn prepare(&mut self, at: Instant) -> Option<(Packet, Option<TxToken>)> {
+        if self.passive {
+            return None;
+        }
+        match &mut self.framing {
+            Framing::Iso(c) => c
+                .host
+                .packet_tx(at)
+                .map(|o| (Packet::Frame(o.packet), Some(o.token))),
+            Framing::Serial(s) => s.queued.take().map(|b| (Packet::Bytes(b), None)),
+        }
+    }
+    pub fn confirm(
+        &mut self,
+        p: &Packet,
+        token: Option<TxToken>,
+        frame_id: u64,
+        trace: &mut Trace,
+    ) -> Result<()> {
+        if let Framing::Iso(c) = &mut self.framing {
+            let at = Instant::from_ticks(trace.now());
+            c.host
+                .packet_tx_done(token.ok_or("Missing CAN token")?, at)
+                .map_err(|e| format!("CAN TX completion: {e:?}"))?;
+            if let (Some(peer), Packet::Frame(f)) = (&mut c.peer, p) {
+                let _ = peer.packet_rx(*f, at);
+                if peer.received().is_some() {
+                    peer.release_received()
+                }
+            }
+            if p.data()[0] >> 4 == 3 {
+                self.rx_frames.push(frame_id);
+                return Ok(());
+            }
+            self.tx_frames.push(frame_id);
+            if !matches!(c.host.tx_status(), TxStatus::Complete(_)) {
+                return Ok(());
+            }
+        } else {
+            self.tx_frames.push(frame_id)
+        }
+        self.tx_completed(trace);
+        Ok(())
+    }
+    pub fn inbound(&mut self, p: &Packet, frame_id: u64, dir: &'static str, trace: &mut Trace) {
+        let at = Instant::from_ticks(trace.now());
+        let mut ready = vec![];
+        match (&mut self.framing, p) {
+            (Framing::Serial(s), Packet::Bytes(b)) => {
+                for &v in b {
+                    if s.discard {
+                        if v == 0 {
+                            s.discard = false
+                        }
+                        continue;
+                    }
+                    if v == 0 && s.body.is_empty() {
+                        continue;
+                    }
+                    if self.rx_frames.last() != Some(&frame_id) {
+                        self.rx_frames.push(frame_id)
+                    }
+                    if v != 0 {
+                        if s.body.len() >= 4120 {
+                            s.discard = true;
+                            s.body.clear();
+                            self.rx_frames.clear();
+                            trace.error(&self.layer.id, "COBS overrun")
+                        } else {
+                            s.body.push(v)
+                        }
+                    } else {
+                        let mut data = vec![0; 4095];
+                        match commkit_tp_cobs::decode(&s.body, &mut data) {
+                            Ok(n) => {
+                                data.truncate(n);
+                                ready.push((data, std::mem::take(&mut self.rx_frames), false))
+                            }
+                            Err(_) => {
+                                self.rx_frames.clear();
+                                trace.error(&self.layer.id, "Invalid COBS frame")
+                            }
+                        }
+                        s.body.clear()
+                    }
+                }
+            }
+            (Framing::Iso(c), Packet::Frame(f))
+                if !f.rtr && f.fd == c.fd && (f.id == c.rx || self.passive && f.id == c.tx) =>
+            {
+                let reverse = f.id == c.tx;
+                let pci = f.data().first().map_or(255, |b| b >> 4);
+                if pci == 3 && self.passive {
+                    let opposite = if reverse {
+                        &mut self.rx_frames
+                    } else {
+                        &mut c.reverse_frames
+                    };
+                    if !opposite.is_empty() && opposite.len() < 8192 {
+                        opposite.push(frame_id)
+                    }
+                    return;
+                }
+                let (decoder, frames) = if reverse {
+                    (c.reverse.as_mut().unwrap(), &mut c.reverse_frames)
+                } else {
+                    (&mut c.host, &mut self.rx_frames)
+                };
+                if pci <= 1 {
+                    frames.clear()
+                }
+                if pci == 3 {
+                    if self.tx.is_some() && self.tx_frames.len() < 8192 {
+                        self.tx_frames.push(frame_id)
+                    }
+                } else {
+                    frames.push(frame_id)
+                }
+                if decoder.packet_rx(*f, at).is_err() {
+                    frames.clear();
+                    return;
+                }
+                // A monitor advances its private receive machine past the FC boundary.
+                // prepare() can never emit this synthetic confirmation to a device.
+                if self.passive
+                    && let Some(fc) = decoder.packet_tx(at)
+                {
+                    let _ = decoder.packet_tx_done(fc.token, at);
+                }
+                if let Some(msg) = decoder.received() {
+                    ready.push((msg.to_vec(), std::mem::take(frames), reverse));
+                    decoder.release_received()
+                }
+            }
+            _ => {}
+        }
+        for (data, frames, reverse) in ready {
+            self.receive(&data, &frames, reverse, dir, trace)
+        }
+    }
+    pub fn virtual_rx(&mut self, now: u64) -> Option<Packet> {
+        if !self.virtual_bus {
+            return None;
+        }
+        let due = self.responses.front().is_some_and(|(at, _)| *at <= now);
+        match &mut self.framing {
+            Framing::Serial(_) => {
+                due.then(|| Packet::Bytes(cobs(&self.responses.pop_front().unwrap().1)))
+            }
+            Framing::Iso(c) => {
+                let peer = c.peer.as_mut()?;
+                let at = Instant::from_ticks(now);
+                if due && peer.poll(at) == IsoTpState::Idle {
+                    let (_, reply) = self.responses.pop_front()?;
+                    peer.write(&reply).ok()?;
+                }
+                let out = peer.packet_tx(at)?;
+                peer.packet_tx_done(out.token, at).ok()?;
+                Some(Packet::Frame(out.packet))
+            }
+        }
+    }
+}
+
+// Deterministic software ECU. Only virtual devices construct this peer.
+fn virtual_replies(data: &[u8], now: u64) -> Vec<(u64, Vec<u8>)> {
+    let reply = match data {
+        [0x3e, 0x80] => return vec![],
+        [0x3e, 0] | [0x3e] => vec![0x7e, 0],
+        [0x10, s] => vec![0x50, *s, 0, 50, 1, 244],
+        [0x22, rest @ ..]
+            if !rest.is_empty()
+                && rest.len() <= 1364
+                && rest.chunks(2).all(|v| v == [0x69, 0x6a]) =>
+        {
+            let mut b = vec![0x62];
+            for _ in rest.chunks(2) {
+                b.extend([0x69, 0x6a]);
+                b.extend(((now / 1000) as u32).to_be_bytes())
+            }
+            b
+        }
+        [0x31, sub, hi, lo, ..] => {
+            return vec![
+                (now + 15000, vec![0x7f, 0x31, 0x78]),
+                (now + 2600000, vec![0x71, *sub, *hi, *lo]),
+            ];
+        }
+        [sid, ..] => vec![0x7f, *sid, 0x31],
+        _ => return vec![],
+    };
+    vec![(now + 5000, reply)]
+}

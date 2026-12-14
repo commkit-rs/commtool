@@ -1,0 +1,426 @@
+use crate::{
+    Result,
+    channel::Channel,
+    config::{Kind, Layer, Workspace, can_id},
+    filters::Bank,
+    io::{Fault, Packet, Port},
+    trace::Trace,
+};
+use commkit::{Instant, TxToken};
+use commkit_link_can::{CanBusState, CanError, CanFrame};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+
+#[cfg(test)]
+mod tests;
+
+struct Flight {
+    packet: Packet,
+    owner: Option<usize>,
+    token: Option<TxToken>,
+    deadline: u64,
+    submitted: bool,
+    early: Vec<(Packet, u64)>,
+}
+pub struct Bus {
+    pub cfg: Layer,
+    pub channels: Vec<Channel>,
+    pub filters: Option<Bank>,
+    port: Option<Port>,
+    flight: Option<Flight>,
+    raw: VecDeque<Packet>,
+    next: usize,
+    pub error: Option<String>,
+    fault_at: u64,
+    retry_at: Option<u64>,
+    check_at: u64,
+    error_passive: bool,
+}
+impl Bus {
+    pub fn new(cfg: &Layer, ws: &Workspace) -> Result<Self> {
+        let channels = ws
+            .children(&cfg.id)
+            .map(|n| Channel::new(cfg, n.clone(), ws.children(&n.id).next().cloned()))
+            .collect::<Result<_>>()?;
+        let filters = (cfg.kind == Kind::Can)
+            .then(|| Bank::new(cfg, ws))
+            .transpose()?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            filters,
+            channels,
+            port: None,
+            flight: None,
+            raw: VecDeque::new(),
+            next: 0,
+            error: None,
+            fault_at: 0,
+            retry_at: None,
+            check_at: 0,
+            error_passive: false,
+        })
+    }
+    pub fn online(&self) -> bool {
+        self.port.is_some()
+    }
+    pub fn recovering(&self) -> bool {
+        self.retry_at.is_some()
+    }
+    pub fn busy(&self) -> bool {
+        self.flight.is_some() || !self.raw.is_empty() || self.channels.iter().any(Channel::busy)
+    }
+    pub fn same_device(&self, other: &Self) -> bool {
+        let (a, b) = (&self.cfg, &other.cfg);
+        a.device == b.device
+            && a.rate == b.rate
+            && a.passive == b.passive
+            && a.fd == b.fd
+            && a.data_rate == b.data_rate
+    }
+    pub fn unchanged(&self, other: &Self) -> bool {
+        self.cfg == other.cfg
+            && self.channels.len() == other.channels.len()
+            && self
+                .channels
+                .iter()
+                .zip(&other.channels)
+                .all(|(a, b)| a.layer == b.layer && a.diag == b.diag)
+    }
+    pub fn reuse(&mut self, old: &mut Self) -> Result<()> {
+        if !self.same_device(old) || !old.online() {
+            return Ok(());
+        }
+        if let Some(bank) = &self.filters
+            && !old.recovering()
+        {
+            bank.install(old.port.as_mut().unwrap())?
+        }
+        self.retry_at = old.retry_at;
+        self.error = old.error.take();
+        self.fault_at = old.fault_at;
+        self.error_passive = old.error_passive;
+        self.port = old.port.take();
+        for new in &mut self.channels {
+            if let Some(previous) = old
+                .channels
+                .iter_mut()
+                .find(|p| p.layer == new.layer && p.diag == new.diag)
+            {
+                std::mem::swap(new, previous)
+            }
+        }
+        Ok(())
+    }
+    pub fn open(&mut self) -> Result<()> {
+        if self.online() {
+            return Ok(());
+        }
+        let mut port = Port::open(&self.cfg)?;
+        if let Some(bank) = &self.filters {
+            bank.install(&mut port)?
+        }
+        self.port = Some(port);
+        self.error = None;
+        Ok(())
+    }
+    pub fn disconnect(&mut self, reason: Option<String>) {
+        self.retry_at = None;
+        self.error_passive = false;
+        self.check_at = 0;
+        self.port = None;
+        self.flight = None;
+        self.error = reason;
+        self.raw.clear();
+        for c in &mut self.channels {
+            *c =
+                Channel::new(&self.cfg, c.layer.clone(), c.diag.clone()).expect("validated channel")
+        }
+    }
+    pub fn status(&self, now: u64) -> Value {
+        json!({"id":self.cfg.id,"connected":self.online(),"recovering":self.recovering(),"error":self.error,"channels":self.channels.iter().map(|c|c.status(now)).collect::<Vec<_>>()})
+    }
+    pub fn raw_packet(&self, id: &str, data: Vec<u8>) -> Result<Packet> {
+        if self.cfg.kind == Kind::Uart {
+            if data.is_empty() {
+                return Err("Enter UART data".into());
+            }
+            return Ok(Packet::Bytes(data));
+        }
+        let fd = self.cfg.fd;
+        CanFrame::new(can_id(id)?, fd, fd, false, &data)
+            .map(Packet::Frame)
+            .map_err(|e| format!("CAN frame: {e:?}. Check ID and DLC length."))
+    }
+    pub fn queue(&mut self, p: Packet) -> Result<()> {
+        if self.cfg.passive {
+            return Err("Passive bus".into());
+        }
+        if self.raw.len() >= 64 {
+            return Err("Transmit queue full".into());
+        }
+        self.raw.push_back(p);
+        Ok(())
+    }
+    pub fn receive(&mut self, p: &Packet, trace: &mut Trace) {
+        if let (Packet::Frame(f), Some(bank)) = (p, &self.filters)
+            && !bank.accepts(f)
+        {
+            return;
+        }
+        let seq = trace.wire(&self.cfg.id, "RX", p, None);
+        if let (Packet::Frame(f), Some(bank)) = (p, &self.filters) {
+            for (i, (ch, wanted)) in self.channels.iter_mut().zip(bank.recipients(f)).enumerate() {
+                if wanted {
+                    // Reading an RX packet can consume the echo first. Deliver the
+                    // reply to this transport after confirming its outgoing token.
+                    if let Some(t) = &mut self.flight
+                        && t.owner == Some(i)
+                        && f.fd == ch.layer.fd
+                    {
+                        if !t.submitted {
+                            // A response before acceptance cannot belong to this send.
+                            continue;
+                        }
+                        if t.early.len() < 256 {
+                            t.early.push((p.clone(), seq));
+                        } else if t.deadline != 0 {
+                            trace.error(
+                                &ch.layer.id,
+                                "RX backlog while waiting for TX confirmation",
+                            );
+                            t.deadline = 0;
+                        }
+                        continue;
+                    }
+                    ch.inbound(p, seq, "RX", trace)
+                }
+            }
+        } else {
+            for ch in &mut self.channels {
+                ch.inbound(p, seq, "RX", trace)
+            }
+        }
+    }
+    fn fault(&mut self, reason: String, trace: &mut Trace) {
+        self.fault_at = trace.now();
+        if self.error.as_ref() != Some(&reason) {
+            trace.error(&self.cfg.id, &reason);
+        }
+        self.error = Some(reason);
+    }
+    fn start_recovery(&mut self, reason: String, trace: &mut Trace) {
+        self.fault(reason.clone(), trace);
+        if let Some(Port::Can(link)) = &mut self.port {
+            link.abort_tracked();
+        }
+        self.flight = None;
+        self.raw.clear();
+        for c in &mut self.channels {
+            c.timer = None;
+            c.fail_link(&reason, trace);
+        }
+        self.retry_at = Some(trace.now() + 500_000);
+    }
+    fn recover(&mut self, trace: &mut Trace) {
+        let port = self.port.as_mut().unwrap();
+        let result = port
+            .recover_can(&self.cfg)
+            .and_then(|()| self.filters.as_ref().unwrap().install(port));
+        match result {
+            Ok(()) => {
+                self.retry_at = None;
+                self.error = None;
+                self.error_passive = false;
+                self.check_at = 0;
+                trace.record(&self.cfg.id, "INFO", &[], &[], "CAN recovered", None);
+            }
+            Err(reason) => {
+                self.fault(reason, trace);
+                self.retry_at = Some(trace.now() + 2_000_000);
+            }
+        }
+    }
+    fn handle_fault(&mut self, fault: Fault, trace: &mut Trace) -> Result<bool> {
+        let reason = fault.message();
+        match fault {
+            Fault::Can(_, CanError::BusOff | CanError::NotOpen) => {
+                self.start_recovery(reason, trace)
+            }
+            Fault::Can(..) => self.fault(reason, trace),
+            Fault::Other(_) => return Err(reason),
+        }
+        Ok(false)
+    }
+    fn advance_tx(&mut self, trace: &mut Trace) -> Result<bool> {
+        let Some(mut t) = self.flight.take() else {
+            return Ok(false);
+        };
+        let port = self.port.as_mut().unwrap();
+        let result = if trace.now() >= t.deadline {
+            if !matches!(port, Port::Can(_)) {
+                return Err("Transmit confirmation timed out".into());
+            }
+            Err(Fault::Can(
+                if t.submitted {
+                    "confirmation timed out"
+                } else {
+                    "send timed out"
+                },
+                CanError::TransmitFailed,
+            ))
+        } else if t.submitted {
+            port.done()
+        } else {
+            match port.send(&t.packet) {
+                Ok(()) => {
+                    t.submitted = true;
+                    self.flight = Some(t);
+                    return Ok(true);
+                }
+                Err(Fault::Can(_, CanError::TxBusy)) => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        match result {
+            Ok(false) => {
+                self.flight = Some(t);
+                return Ok(false);
+            }
+            Err(fault) => {
+                if t.submitted
+                    && let Port::Can(link) = port
+                {
+                    link.abort_tracked();
+                }
+                if let Some(i) = t.owner
+                    && !matches!(fault, Fault::Can(_, CanError::BusOff | CanError::NotOpen))
+                {
+                    self.channels[i].fail_link(&fault.message(), trace);
+                }
+                return self.handle_fault(fault, trace);
+            }
+            Ok(true) => {}
+        }
+        if !self.error_passive {
+            self.error = None;
+        }
+        let id = t.owner.and_then(|i| self.channels[i].request());
+        let frame = trace.wire(&self.cfg.id, "TX", &t.packet, id);
+        // Hardware echoes are consumed by TrackedCan. A passive tap still needs
+        // the local half of the conversation, exactly once and only after confirmation.
+        if let (Packet::Frame(f), Some(bank)) = (&t.packet, &self.filters) {
+            for (ch, wanted) in self.channels.iter_mut().zip(bank.recipients(f)) {
+                if wanted && ch.passive {
+                    ch.inbound(&t.packet, frame, "TX", trace)
+                }
+            }
+        }
+        if let Some(i) = t.owner {
+            if let Err(reason) = self.channels[i].confirm(&t.packet, t.token, frame, trace) {
+                self.channels[i].fail_link(&reason, trace);
+                self.fault(reason, trace);
+            } else {
+                for (p, seq) in t.early {
+                    self.channels[i].inbound(&p, seq, "RX", trace);
+                }
+            }
+        }
+        Ok(true)
+    }
+    pub fn poll(&mut self, trace: &mut Trace, sequence: &mut u64) -> Result<bool> {
+        if !self.online() {
+            return Ok(false);
+        }
+        let now = trace.now();
+        if let Some(due) = self.retry_at {
+            if now >= due {
+                self.recover(trace);
+            }
+            return Ok(false);
+        }
+        if now >= self.check_at
+            && let Some(Port::Can(link)) = &self.port
+        {
+            self.check_at = now + 250_000;
+            let state = link.state();
+            if matches!(state, CanBusState::Closed | CanBusState::BusOff) {
+                self.start_recovery(format!("CAN state: {state:?}"), trace);
+                return Ok(false);
+            }
+            if self.error_passive != (state == CanBusState::ErrorPassive) {
+                self.error_passive = state == CanBusState::ErrorPassive;
+                if self.error_passive {
+                    self.fault("CAN state: ErrorPassive".into(), trace);
+                } else {
+                    trace.record(
+                        &self.cfg.id,
+                        "INFO",
+                        &[],
+                        &[],
+                        "CAN state: ErrorActive",
+                        None,
+                    );
+                    self.error = None;
+                }
+            }
+        }
+        if !self.error_passive && now.saturating_sub(self.fault_at) > 3_000_000 {
+            self.error = None;
+        }
+        let mut work = self.advance_tx(trace)?;
+        if self.recovering() {
+            return Ok(false);
+        }
+        for (i, c) in self.channels.iter_mut().enumerate() {
+            if self.flight.as_ref().is_some_and(|t| t.owner == Some(i)) {
+                continue;
+            }
+            c.poll(Instant::from_ticks(trace.now()), trace, sequence)
+        }
+        for _ in 0..32 {
+            let packet = match self.port.as_mut().unwrap().recv() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(e) => return self.handle_fault(e, trace),
+            };
+            self.receive(&packet, trace);
+            work = true
+        }
+        for i in 0..self.channels.len() {
+            if let Some(packet) = self.channels[i].virtual_rx(trace.now()) {
+                self.receive(&packet, trace);
+                work = true
+            }
+        }
+        if self.cfg.passive || self.flight.is_some() {
+            return Ok(work);
+        }
+        // Rotate through logical channels and raw sends, with one tracked TX on the link.
+        let count = self.channels.len() + 1;
+        for _ in 0..count {
+            let i = self.next;
+            self.next = (i + 1) % count;
+            let at = trace.now();
+            let scheduled = if i == self.channels.len() {
+                self.raw.pop_front().map(|p| (p, None, None))
+            } else {
+                self.channels[i]
+                    .prepare(Instant::from_ticks(at))
+                    .map(|(p, token)| (p, Some(i), token))
+            };
+            if let Some((packet, owner, token)) = scheduled {
+                let timeout = owner.map_or(5_000_000, |i| self.channels[i].tx_timeout());
+                self.flight = Some(Flight {
+                    packet,
+                    owner,
+                    token,
+                    deadline: at + timeout,
+                    submitted: false,
+                    early: vec![],
+                });
+                return self.advance_tx(trace);
+            }
+        }
+        Ok(work)
+    }
+}

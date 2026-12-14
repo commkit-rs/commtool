@@ -1,0 +1,320 @@
+use crate::Result;
+use commkit_link_can::CanId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[serde(rename = "CAN")]
+    Can,
+    #[serde(rename = "UART")]
+    Uart,
+    #[serde(rename = "ISO-TP")]
+    Iso,
+    #[serde(rename = "COBS")]
+    Cobs,
+    #[serde(rename = "UDS")]
+    Uds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Layer {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: Kind,
+    pub parent: String,
+    pub passive: bool,
+    pub device: String,
+    pub rate: u32,
+    pub fd: bool,
+    pub data_rate: u32,
+    pub tx: String,
+    pub rx: String,
+    pub filters: Option<Vec<Filter>>,
+    pub no_response_timeout_ms: u32,
+    pub timeout_ms: u32,
+    pub message: String,
+    pub interval: u32,
+}
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: Kind::Can,
+            parent: String::new(),
+            passive: false,
+            device: String::new(),
+            rate: 500000,
+            fd: false,
+            data_rate: 2000000,
+            filters: None,
+            tx: "7E0".into(),
+            rx: "7E8".into(),
+            no_response_timeout_ms: 150,
+            timeout_ms: 5500,
+            message: "3E".into(),
+            interval: 2000,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    pub id: String,
+    pub mask: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logger {
+    pub id: String,
+    pub name: String,
+    pub sources: Vec<String>,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Column {
+    Time,
+    Dir,
+    Layer,
+    Id,
+    Service,
+    Bytes,
+    Hex,
+    Ascii,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub version: u32,
+    pub name: String,
+    pub nodes: Vec<Layer>,
+    pub logs: Vec<Logger>,
+    #[serde(default)]
+    pub clock: String,
+    // View-only settings stay outside Layer so changing them leaves active links alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub columns: BTreeMap<String, Vec<Column>>,
+}
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            name: "Untitled".into(),
+            nodes: vec![],
+            logs: vec![],
+            clock: "full".into(),
+            columns: BTreeMap::new(),
+        }
+    }
+}
+impl Workspace {
+    pub fn get(&self, id: &str) -> Result<&Layer> {
+        self.nodes
+            .iter()
+            .find(|l| l.id == id)
+            .ok_or_else(|| format!("Unknown layer: {id}"))
+    }
+    pub fn children<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Layer> {
+        self.nodes.iter().filter(move |n| n.parent == id)
+    }
+    pub fn root<'a>(&'a self, id: &str) -> Result<&'a Layer> {
+        let mut layer = self.get(id)?;
+        while !layer.parent.is_empty() {
+            layer = self.get(&layer.parent)?;
+        }
+        Ok(layer)
+    }
+    pub fn active(&self, id: &str) -> Result<()> {
+        let mut layer = self.get(id)?;
+        loop {
+            if layer.passive {
+                return Err(format!("{} is passive", layer.name));
+            }
+            if layer.parent.is_empty() {
+                return Ok(());
+            }
+            layer = self.get(&layer.parent)?;
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        use Kind::*;
+        if self.version != 1
+            || self.nodes.len() > 256
+            || self.logs.len() > 64
+            || self.name.trim().is_empty()
+            || self.name.len() > 180
+        {
+            return Err("Invalid configuration version, name or size".into());
+        }
+        let mut ids = HashSet::new();
+        for (id, name) in self
+            .nodes
+            .iter()
+            .map(|n| (&n.id, &n.name))
+            .chain(self.logs.iter().map(|l| (&l.id, &l.name)))
+        {
+            if id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                || !ids.insert(id)
+                || name.trim().is_empty()
+                || name.len() > 100
+            {
+                return Err("Each layer and log needs a unique ID and a name".into());
+            }
+        }
+        for (id, columns) in &self.columns {
+            let mixed = id == "#all" || self.logs.iter().any(|l| l.id == *id);
+            let kind = if mixed {
+                None
+            } else {
+                Some(self.get(id)?.kind)
+            };
+            let mut seen = HashSet::new();
+            if columns.is_empty()
+                || columns.iter().any(|c| {
+                    !seen.insert(c)
+                        || match c {
+                            Column::Layer => !mixed,
+                            Column::Id => !mixed && !matches!(kind, Some(Can | Uds)),
+                            Column::Service => kind != Some(Uds),
+                            _ => false,
+                        }
+                })
+            {
+                return Err(format!("Invalid column selection for {id}"));
+            }
+        }
+        let mut devices = HashSet::new();
+        let mut routes = HashSet::new();
+        for l in &self.nodes {
+            match l.kind {
+                Can | Uart => {
+                    if !l.parent.is_empty()
+                        || l.device.is_empty()
+                        || l.rate == 0
+                        || !devices.insert(l.device.to_ascii_lowercase())
+                    {
+                        return Err("Use one interface per device with a positive bit rate".into());
+                    }
+                    let (provider, addr) =
+                        l.device.split_once(':').ok_or("Missing device provider")?;
+                    if addr.is_empty()
+                        || !matches!(
+                            (provider, l.kind),
+                            ("virtual-can", Can)
+                                | ("virtual-uart", Uart)
+                                | ("uart", Uart)
+                                | ("socketcan" | "peak-can" | "j2534", Can)
+                        )
+                    {
+                        return Err("Incompatible interface provider".into());
+                    }
+                    if provider == "j2534" && (l.fd || l.passive) {
+                        return Err("J2534 supports Classic CAN without hardware listen-only. Set individual transports to passive for monitoring.".into());
+                    }
+                    if l.fd && (l.kind != Can || l.data_rate < l.rate) {
+                        return Err("Invalid CAN FD data rate".into());
+                    }
+                }
+                Iso => {
+                    let bus = self.get(&l.parent)?;
+                    if bus.kind != Can {
+                        return Err("ISO-TP requires CAN".into());
+                    }
+                    if l.fd && !bus.fd {
+                        return Err(format!(
+                            "{} requires CAN FD. Select Classic CAN or enable FD on {}.",
+                            l.name, bus.name
+                        ));
+                    }
+                    let (tx, rx) = (can_id(&l.tx)?, can_id(&l.rx)?);
+                    if tx == rx {
+                        return Err("TX and RX IDs must differ".into());
+                    }
+                    if !l.passive && !routes.insert((&l.parent, rx.raw(), rx.is_extended(), l.fd)) {
+                        return Err(
+                            "Only one active ISO-TP receiver per RX ID and frame format".into()
+                        );
+                    }
+                }
+                Cobs => {
+                    if self.get(&l.parent)?.kind != Uart || self.children(&l.parent).count() > 1 {
+                        return Err("Use one COBS decoder per UART".into());
+                    }
+                }
+                Uds => {
+                    if !matches!(self.get(&l.parent)?.kind, Iso | Cobs)
+                        || self.children(&l.parent).count() > 1
+                    {
+                        return Err("Use one UDS client per transport".into());
+                    }
+                    if [l.interval, l.no_response_timeout_ms, l.timeout_ms]
+                        .iter()
+                        .any(|v| !(1..=3600000).contains(v))
+                        || bytes(&l.message)?.is_empty()
+                    {
+                        return Err("Check UDS timers and tester present bytes".into());
+                    }
+                }
+            }
+        }
+        for l in &self.logs {
+            if l.sources.is_empty() || l.sources.iter().any(|id| self.get(id).is_err()) {
+                return Err("Select existing logger sources".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn demo() -> Self {
+        serde_json::from_str(include_str!("../examples/Bench.ctcfg")).expect("built-in workspace")
+    }
+}
+
+pub fn can_id(s: &str) -> Result<CanId> {
+    let s = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let raw = u32::from_str_radix(s, 16).map_err(|_| "Use a hexadecimal CAN ID")?;
+    if s.len() > 8 || !s.bytes().all(|c| c.is_ascii_hexdigit()) || raw > 0x1fff_ffff {
+        return Err("Invalid CAN ID".into());
+    }
+    Ok(if s.len() > 3 || raw > 0x7ff {
+        CanId::Extended(raw)
+    } else {
+        CanId::Standard(raw as u16)
+    })
+}
+pub fn id_text(id: CanId) -> String {
+    if id.is_extended() {
+        format!("{:08X}", id.raw())
+    } else {
+        format!("{:03X}", id.raw())
+    }
+}
+pub fn bytes(s: &str) -> Result<Vec<u8>> {
+    let h: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !h.bytes().all(|c| c.is_ascii_hexdigit()) || !h.len().is_multiple_of(2) || h.len() > 8190 {
+        return Err("Enter up to 4095 complete hexadecimal bytes".into());
+    }
+    (0..h.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| "Invalid hexadecimal data".to_owned())
+        })
+        .collect()
+}
+pub fn hex(b: &[u8]) -> String {
+    const H: &[u8] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(b.len() * 3);
+    for &v in b {
+        if !s.is_empty() {
+            s.push(' ')
+        }
+        s.push(H[(v >> 4) as usize] as char);
+        s.push(H[(v & 15) as usize] as char)
+    }
+    s
+}

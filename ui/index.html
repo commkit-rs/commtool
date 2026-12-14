@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Commtool</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<div id="ctdesk">
+ <div class="toolbar flex">
+  <span id="logo"></span><b class="title">Commtool</b><span class="sep"></span>
+  <details class="menu" name="files">
+   <summary>Config</summary>
+   <div>
+    <button class="plain" data-do="save">Save .ctcfg…<kbd>Ctrl+S</kbd></button>
+    <button class="plain" data-do="load">Load .ctcfg…<kbd>Ctrl+O</kbd></button>
+   </div>
+  </details>
+  <details class="menu" name="files">
+   <summary>Logs</summary>
+   <div>
+    <button class="plain" data-do="save_log">Save .ctlog…<kbd>Ctrl+Shift+S</kbd></button>
+    <button class="plain" data-do="load_log">Load .ctlog…<kbd>Ctrl+Shift+O</kbd></button>
+    <div class="small">Export</div>
+    <button class="plain" data-do="export_can" title="All classic CAN data frames across all interfaces">CAN · SavvyCAN (.csv)…</button>
+   </div>
+  </details>
+  <span class="sep"></span><span id="ctfile"></span>
+  <button class="right plain shortcuts" title="Double-click a message to copy it into Send. Click the arrow to inspect the packet.&#10;In frame and message fields, ↑ / ↓ recall history. Enter sends and clears.&#10;Shift+Enter retains the message. Hold Shift+Enter to repeat.&#10;Ctrl+S saves the configuration. Ctrl+O loads a configuration.">Shortcuts</button>
+ </div>
+ <div class="work">
+  <div class="side" id="cttree"></div>
+  <div class="main">
+   <div class="heading flex" id="cthead"></div>
+   <div class="log" id="ctlog" aria-label="Time-ordered traffic" tabindex="0"></div>
+   <div id="ctsend"></div>
+  </div>
+ </div>
+ <div class="foot flex small"><span id="ctcount"></span><span class="sep"></span><span id="ctstatus" role="status"></span><span class="right" id="connection"></span><span id="ctclock"></span></div>
+ <div id="ctpopup"></div>
+</div>
+<script>const icons=/*ICONS*/;
+/*SCRIPT*/</script>
+</body></html>
