@@ -847,10 +847,15 @@ function editor() {
     '<div class="tabs">' +
     (uds
       ? act('sendtab', 'Send', tab === 'send' ? 'selected' : '') +
-        act('tester', 'Tester present', tab === 'tester' ? 'selected' : '') +
-        '<div id="tpstate" class="right flex"></div>'
+        act('tester', 'Tester present', tab === 'tester' ? 'selected' : '')
       : '<b style="padding:7px 0">' + label + '</b>') +
-    '</div><div class="edit">';
+    '<div class="right flex">' +
+    (uds ? '<div id="tpstate" class="flex"></div>' : '') +
+    '<button class="plain shortcuts" title="Double-click a message to copy it into Send. Click the arrow to inspect the packet.&#10;' +
+    'In frame and message fields, ↑ / ↓ recall history. Enter sends and clears.&#10;' +
+    'Shift+Enter retains the message. Hold Shift+Enter to repeat.&#10;' +
+    'Ctrl+S saves the configuration. Ctrl+O loads a configuration.">Shortcuts</button>' +
+    '</div></div><div class="edit">';
   if (!uds) {
     s +=
       '<div class="fields">' +
