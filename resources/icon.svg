@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <title>commkit-rs</title>
+  <g stroke="#E56B43" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M25 69V48L46 27H101"/>
+    <path d="M86 12L101 27L86 42"/>
+  </g>
+  <g stroke="#648BB8" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M103 59V80L82 101H27"/>
+    <path d="M42 86L27 101L42 116"/>
+  </g>
+</svg>

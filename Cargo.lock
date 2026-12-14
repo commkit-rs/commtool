@@ -378,21 +378,21 @@ dependencies = [
 
 [[package]]
 name = "commkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fugit",
 ]
 
 [[package]]
 name = "commkit-diag"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
 name = "commkit-diag-iso-14229-1"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-diag",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "commkit-diag-iso-14230-3"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-diag",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "commkit-hal-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-link-can",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "commkit-hal-j2534"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-hal-desktop",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "commkit-hal-peak-can"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-hal-desktop",
@@ -442,21 +442,21 @@ dependencies = [
 
 [[package]]
 name = "commkit-link-can"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
 name = "commkit-link-uart"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
 ]
 
 [[package]]
 name = "commkit-tp-cobs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-link-uart",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "commkit-tp-iso-15765-2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "commkit",
  "commkit-link-can",

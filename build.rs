@@ -3,9 +3,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use resvg::{tiny_skia, usvg};
     use std::{env, fs, path::PathBuf};
 
-    const LOGO: &str = "../commkit/resources/icon.svg";
-    println!("cargo:rerun-if-changed={LOGO}");
-    let tree = usvg::Tree::from_data(&fs::read(LOGO)?, &usvg::Options::default())?;
+    let tree = usvg::Tree::from_str(
+        include_str!("resources/icon.svg"),
+        &usvg::Options::default(),
+    )?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
     let render = |size| -> Vec<u8> {
         let mut pixmap = tiny_skia::Pixmap::new(size, size).unwrap();

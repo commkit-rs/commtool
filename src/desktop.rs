@@ -12,7 +12,7 @@ use wry::WebViewBuilder;
 fn html() -> String {
     macro_rules! icons {
         ($($name:literal),+) => {
-            json!({ $($name: include_str!(concat!("../../commkit/resources/", $name, ".svg"))),+ })
+            json!({ $($name: include_str!(concat!("../resources/", $name, ".svg"))),+ })
         }
     }
     let icons = icons!(

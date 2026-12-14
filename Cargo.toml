@@ -4,20 +4,25 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Desktop communications workbench and MCP server for commkit"
+repository = "https://github.com/commkit-rs/commtool"
+readme = "README.md"
+authors = ["Nick Daria <contact@nickdaria.com>"]
+categories = ["hardware-support", "visualization"]
+keywords = ["can", "iso-tp", "uds", "diagnostics", "mcp"]
 
 [features]
 default = ["desktop"]
 desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource"]
 
 [dependencies]
-commkit = { path = "../commkit" }
-commkit-hal-desktop = { path = "../commkit-hal-desktop" }
-commkit-link-can = { path = "../commkit-link-can" }
-commkit-link-uart = { path = "../commkit-link-uart" }
-commkit-tp-cobs = { path = "../commkit-tp-cobs" }
-commkit-tp-iso-15765-2 = { path = "../commkit-tp-iso-15765-2" }
-commkit-diag-iso-14229-1 = { path = "../commkit-diag-iso-14229-1" }
-commkit-diag-iso-14230-3 = { path = "../commkit-diag-iso-14230-3" }
+commkit = { path = "../commkit", version = "0.2.0" }
+commkit-hal-desktop = { path = "../commkit-hal-desktop", version = "0.2.0" }
+commkit-link-can = { path = "../commkit-link-can", version = "0.2.0" }
+commkit-link-uart = { path = "../commkit-link-uart", version = "0.2.0" }
+commkit-tp-cobs = { path = "../commkit-tp-cobs", version = "0.2.0" }
+commkit-tp-iso-15765-2 = { path = "../commkit-tp-iso-15765-2", version = "0.2.0" }
+commkit-diag-iso-14229-1 = { path = "../commkit-diag-iso-14229-1", version = "0.2.0" }
+commkit-diag-iso-14230-3 = { path = "../commkit-diag-iso-14230-3", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["local-offset"] }
@@ -27,10 +32,10 @@ rfd = { version = "0.15", optional = true }
 
 # peak-can-sys 0.2 uses C calling conventions that crash with 32-bit PCAN-Basic.
 [target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
-commkit-hal-peak-can = { path = "../commkit-hal-peak-can" }
+commkit-hal-peak-can = { path = "../commkit-hal-peak-can", version = "0.2.0" }
 
 [target.'cfg(windows)'.dependencies]
-commkit-hal-j2534 = { path = "../commkit-hal-j2534" }
+commkit-hal-j2534 = { path = "../commkit-hal-j2534", version = "0.2.0" }
 
 [build-dependencies]
 resvg = { version = "0.45", default-features = false, optional = true }
