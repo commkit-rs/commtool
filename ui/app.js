@@ -155,6 +155,9 @@ function state(update, force = false) {
 async function commit(change, target = selection) {
   const next = structuredClone(ws);
   change(next);
+  for (const id of Object.keys(next.device_names || {})) {
+    if (!next.nodes.some((n) => !n.parent && n.device === id)) delete next.device_names[id];
+  }
   for (const id of Object.keys(next.columns || {})) {
     if (id !== allTraffic.id && !next.nodes.some((n) => n.id === id) && !next.logs.some((l) => l.id === id))
       delete next.columns[id];
@@ -213,7 +216,9 @@ async function changeFile(action) {
 // The scrollbar represents all matching events. Only a viewport plus overscan
 // is requested, and a burst of scroll events coalesces to one pending lookup.
 const box = q('log'),
+  jumpToLatest = q('latest'),
   rowHeight = parseInt(getComputedStyle(r).getPropertyValue('--rh'));
+jumpToLatest.innerHTML = icon('arrow-down');
 let retained = 0,
   total = 0,
   start = 0,
@@ -226,14 +231,14 @@ let fetching = false,
 function counts() {
   const html =
     total.toLocaleString() +
-    ' rows ' +
+    ' rows' +
     (lost
-      ? '<span class="err" title="Older rows expired across all layers">' +
+      ? ' <span class="err" title="Older rows expired across all layers">' +
         lost.toLocaleString() +
-        ' expired</span> '
-      : '') +
-    (!following || expanded ? act('latest', 'Latest', 'plain mutebtn') : '');
+        ' expired</span>'
+      : '');
   if (q('count').innerHTML !== html) q('count').innerHTML = html;
+  jumpToLatest.hidden = following || atBottom();
 }
 function spacer(n, cols) {
   return n
@@ -287,13 +292,17 @@ async function fetchPage() {
 function latest() {
   following = true;
   expanded = null;
+  jumpToLatest.hidden = true;
   requestPage();
+}
+function atBottom() {
+  return box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
 }
 function onScroll() {
   if (!rows.length) return;
-  const was = following;
-  following = !expanded && box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
-  if (was !== following) counts();
+  const bottom = atBottom();
+  following = !expanded && bottom;
+  jumpToLatest.hidden = bottom;
   const first = firstVisible();
   const end = start + rows.length;
   if (
@@ -316,6 +325,7 @@ async function sync() {
     const update = await rpc('sync', { revision, layers: sources(), anchor });
     if (update.revision < revision) return;
     state(update);
+    q('clock').textContent = stamp(update.timestamp_us);
     if (!selection || g !== generation || update.latest < pageSeq || anchor !== rows[0]?.seq) return;
     const view = update.view;
     if (lost !== update.lost) {
@@ -346,6 +356,14 @@ async function sync() {
   } finally {
     setTimeout(sync, 65);
   }
+}
+const deviceRoots = (id) => ws.nodes.filter((n) => !n.parent && n.device === id);
+const deviceName = (id) => ws.device_names?.[id] || id;
+const interfaceName = (n) => n.interface || (n.device.startsWith('j2534:') ? '6/14' : '');
+const interfaceAddress = (n) => [deviceName(n.device), interfaceName(n)].filter(Boolean).join(' · ');
+function sourceName(n) {
+  const board = ws.device_names?.[root(n)?.device];
+  return board ? n.name + ' · ' + board : n?.name;
 }
 function tree() {
   function item(n, i = 0) {
@@ -395,9 +413,35 @@ function tree() {
       'aria-label="' + label + '" title="' + label + '"' + (enabled ? '' : ' disabled'),
     );
   }
+  const groups = new Map();
+  for (const n of ws.nodes) {
+    if (n.parent) continue;
+    if (!groups.has(n.device)) groups.set(n.device, []);
+    groups.get(n.device).push(n);
+  }
+  function deviceRow([id, roots]) {
+    if (!ws.device_names?.[id] && roots.length === 1 && !id.startsWith('virtual-board:'))
+      return item(roots[0]);
+    const connected = roots.filter((n) => connection(n)?.connected).length;
+    return (
+      act(
+        'device',
+        icon('device') +
+          '<span class="nm">' +
+          esc(deviceName(id)) +
+          '</span><span class="kind">' +
+          connected +
+          '/' +
+          roots.length +
+          '</span>',
+        'node device',
+        'style="--indent:0" data-device="' + esc(id) + '" title="Manage ' + esc(id) + '"',
+      ) + roots.map((n) => item(n, 1)).join('')
+    );
+  }
   q('tree').innerHTML =
     '<div class="layer-tools" role="group" aria-label="Add layers">' +
-    addButton('add', 'interface', 'Add interface') +
+    addButton('add', 'device', 'Add device or interface') +
     addButton(
       'transport',
       'transport',
@@ -406,10 +450,7 @@ function tree() {
     ) +
     addButton('diagnostic', 'diagnostics', 'Add diagnostic · UDS', diagnostic) +
     '</div>' +
-    ws.nodes
-      .filter((n) => !n.parent)
-      .map((n) => item(n))
-      .join('') +
+    [...groups].map(deviceRow).join('') +
     '<div class="section sidehead tools"><span>Log windows</span>' +
     act('logger', icon('add'), 'plain ico', 'aria-label="Add logger" title="Add logger"') +
     '</div>' +
@@ -437,14 +478,14 @@ function heading() {
       '<b>' +
       esc(n.name) +
       '</b><span class="grow small">' +
-      n.sources.map((id) => esc(node(id)?.name)).join(' + ') +
+      n.sources.map((id) => esc(sourceName(node(id)))).join(' + ') +
       '</span>' +
       columns +
       act('editlog', 'Sources…');
     return;
   }
   const info = !p
-    ? n.device +
+    ? interfaceAddress(n) +
       ' · ' +
       (n.type === 'UART' ? n.rate + ' 8N1' : (n.fd ? 'FD · ' : '') + n.rate / 1000 + ' kbit/s')
     : n.type === 'ISO-TP'
@@ -489,15 +530,90 @@ function heading() {
     );
 }
 const sources = () => selected().sources || [selection];
+const nrcNames = {
+  0x10: 'GeneralReject',
+  0x11: 'ServiceNotSupported',
+  0x12: 'SubFunctionNotSupported',
+  0x13: 'IncorrectMessageLengthOrInvalidFormat',
+  0x14: 'ResponseTooLong',
+  0x21: 'BusyRepeatRequest',
+  0x22: 'ConditionsNotCorrect',
+  0x24: 'RequestSequenceError',
+  0x25: 'NoResponseFromSubnetComponent',
+  0x26: 'FailurePreventsExecutionOfRequestedAction',
+  0x31: 'RequestOutOfRange',
+  0x33: 'SecurityAccessDenied',
+  0x34: 'AuthenticationRequired',
+  0x35: 'InvalidKey',
+  0x36: 'ExceedNumberOfAttempts',
+  0x37: 'RequiredTimeDelayNotExpired',
+  0x38: 'SecureDataTransmissionRequired',
+  0x39: 'SecureDataTransmissionNotAllowed',
+  0x3A: 'SecureDataVerificationFailed',
+  0x50: 'CertificateVerificationFailedInvalidTimePeriod',
+  0x51: 'CertificateVerificationFailedInvalidSignature',
+  0x52: 'CertificateVerificationFailedInvalidChainOfTrust',
+  0x53: 'CertificateVerificationFailedInvalidType',
+  0x54: 'CertificateVerificationFailedInvalidFormat',
+  0x55: 'CertificateVerificationFailedInvalidContent',
+  0x56: 'CertificateVerificationFailedInvalidScope',
+  0x57: 'CertificateVerificationFailedInvalidCertificate',
+  0x58: 'OwnershipVerificationFailed',
+  0x59: 'ChallengeCalculationFailed',
+  0x5A: 'SettingAccessRightsFailed',
+  0x5B: 'SessionKeyCreationDerivationFailed',
+  0x5C: 'ConfigurationDataUsageFailed',
+  0x5D: 'DeauthenticationFailed',
+  0x70: 'UploadDownloadNotAccepted',
+  0x71: 'TransferDataSuspended',
+  0x72: 'GeneralProgrammingFailure',
+  0x73: 'WrongBlockSequenceCounter',
+  0x78: 'RequestCorrectlyReceivedResponsePending',
+  0x7E: 'SubFunctionNotSupportedInActiveSession',
+  0x7F: 'ServiceNotSupportedInActiveSession',
+  0x81: 'RPMTooHigh',
+  0x82: 'RPMTooLow',
+  0x83: 'EngineIsRunning',
+  0x84: 'EngineIsNotRunning',
+  0x85: 'EngineRunTimeTooLow',
+  0x86: 'TemperatureTooHigh',
+  0x87: 'TemperatureTooLow',
+  0x88: 'VehicleSpeedTooHigh',
+  0x89: 'VehicleSpeedTooLow',
+  0x8A: 'ThrottlePedalTooHigh',
+  0x8B: 'ThrottlePedalTooLow',
+  0x8C: 'TransmissionRangeNotInNeutral',
+  0x8D: 'TransmissionRangeNotInGear',
+  0x8F: 'BrakeSwitchNotClosed',
+  0x90: 'ShifterLeverNotInPark',
+  0x91: 'TorqueConverterClutchLocked',
+  0x92: 'VoltageTooHigh',
+  0x93: 'VoltageTooLow',
+  0x94: 'ResourceTemporarilyNotAvailable',
+};
+function negativeResponse(data) {
+  if (!data.startsWith('7F ') || data.length < 8) return null;
+  const code = data.slice(6, 8);
+  return { sid: data.slice(3, 5), reason: code + ' · ' + (nrcNames[parseInt(code, 16)] || 'Unknown') };
+}
 function udsName(x) {
-  const sid = x.data.slice(0, 2),
-    neg = sid === '7F',
-    s = neg
-      ? x.data.slice(3, 5)
-      : x.dir === 'TX' || x.note === 'Observed request'
-        ? sid
-        : byte(parseInt(sid, 16) - 64);
-  return neg ? 'NRC ' + x.data.slice(6, 8) + ' · ' + (find(s)?.[1] || s) : find(s)?.[1] || 'Unknown';
+  const sid = x.data.slice(0, 2);
+  if (sid === '7F') {
+    const nrc = negativeResponse(x.data);
+    return nrc ? 'NRC ' + nrc.reason : 'Malformed negative response';
+  }
+  const request = x.dir === 'TX' || x.note === 'Observed request' ? sid : byte(parseInt(sid, 16) - 64);
+  return find(request)?.[1] || 'Unknown';
+}
+function udsDetails(e, source) {
+  if (source?.type !== 'UDS' || !['TX', 'RX'].includes(e.dir)) return '';
+  const nrc = negativeResponse(e.data);
+  if (!nrc) return '';
+  const service = find(nrc.sid)?.[1] || 'Unknown';
+  return (
+    '<span class="small">Service</span><span>' + esc(nrc.sid + ' · ' + service) + '</span>' +
+    '<span class="small">NRC</span><span class="err">' + esc(nrc.reason) + '</span>'
+  );
 }
 function columnLabels(n) {
   return {
@@ -515,9 +631,8 @@ function columnLabels(n) {
     ascii: 'Data (ASCII)',
   };
 }
-const defaultColumns = (labels) => Object.keys(labels).filter((key) => key !== 'ascii');
 function visibleColumns(n, labels) {
-  return ws.columns && Object.hasOwn(ws.columns, n.id) ? ws.columns[n.id] : defaultColumns(labels);
+  return ws.columns && Object.hasOwn(ws.columns, n.id) ? ws.columns[n.id] : Object.keys(labels);
 }
 function columnList(labels, visible) {
   const order = [...visible, ...Object.keys(labels).filter((key) => !visible.includes(key))];
@@ -569,7 +684,7 @@ async function applyColumns(n) {
     return;
   }
   const columns = { ...ws.columns, [n.id]: visible };
-  if (visible.join() === defaultColumns(labels).join()) delete columns[n.id];
+  if (visible.join() === Object.keys(labels).join()) delete columns[n.id];
   const value = await rpc('workspace_apply', { revision, workspace: { ...ws, columns } });
   close();
   if (value.revision < revision) return;
@@ -599,7 +714,7 @@ function trafficCell(key, e, source, noticeColumn) {
     case 'dir':
       return '<td class="' + e.dir.toLowerCase() + '"><b>' + e.dir + '</b></td>';
     case 'layer': {
-      const name = esc(source?.name ?? e.id);
+      const name = esc(sourceName(source) ?? e.id);
       return '<td class="label" title="' + name + '">' + name + '</td>';
     }
     case 'id':
@@ -608,7 +723,7 @@ function trafficCell(key, e, source, noticeColumn) {
       const service = notice ? '' : udsName(e);
       const desc =
         esc(service) +
-        (service && e.note && !['positive', 'negative'].includes(e.note) ? ' · ' + esc(e.note) : '');
+        (service && e.note && !['positive', 'negative', 'pending'].includes(e.note) ? ' · ' + esc(e.note) : '');
       return (
         '<td title="' +
         desc +
@@ -645,6 +760,7 @@ function log(follow = false, scrollY = box.scrollTop) {
       act('demo', 'Open virtual bench') +
       '</div></div>';
     q('count').textContent = 'No interfaces';
+    jumpToLatest.hidden = true;
     return;
   }
   const events = rows;
@@ -704,9 +820,13 @@ function log(follow = false, scrollY = box.scrollTop) {
         (e.fd ? '· FD ' : '') +
         (e.brs ? 'BRS ' : '') +
         (e.rtr ? 'RTR' : '') +
-        '</b><span>' +
+        '</b><div class="payload">' +
+        udsDetails(e, source) +
+        '<span class="small">Data (hex)</span><span>' +
         esc(e.data) +
-        '</span>' +
+        '</span><span class="small">Data (ASCII)</span><span class="ascii">' +
+        asciiData(e.data) +
+        '</span></div>' +
         (expanded.frames.length
           ? '<b>Frames · ' +
             expanded.frames.length +
@@ -741,7 +861,6 @@ function log(follow = false, scrollY = box.scrollTop) {
   box.scrollTop = follow ? box.scrollHeight : y;
   box.scrollLeft = x;
   counts();
-  q('clock').textContent = ws.clock === 'micro' ? 'hh:mm:micros' : 'hh:mm:ss.ffffff';
 }
 async function expand(row) {
   const seq = +row.dataset.row;
@@ -1149,42 +1268,152 @@ function rates(n) {
         : '')
   );
 }
-let devices = [];
-async function addInterface() {
-  const info = await rpc('interfaces');
-  devices = info.devices.filter((i) => !ws.nodes.some((n) => n.device === i.id));
+let devices = [],
+  managedDevice = '';
+const pickedDevice = () => devices.find((d) => d.id === el('newdev').value);
+function inWorkspace(device, port) {
+  return ws.nodes.some(
+    (n) =>
+      !n.parent &&
+      ((n.device === device.id && (n.interface || '') === port.key) ||
+        (port.legacy_id && n.device === port.legacy_id)),
+  );
+}
+async function addInterface(preselected = '') {
+  const info = await rpc('devices');
+  devices = info.devices;
+  const module = devices.find((d) => d.id === 'virtual-board:1');
+  if (module) {
+    const ids = new Set(ws.nodes.filter((n) => n.device?.startsWith('virtual-board:')).map((n) => n.device));
+    let index = 1;
+    while (ids.has('virtual-board:' + index)) index++;
+    ids.add('virtual-board:' + index);
+    ids.delete(module.id);
+    for (const id of ids)
+      devices.push({ ...module, id, label: ws.device_names?.[id] || 'Virtual module ' + id.slice(14) });
+  }
   for (const [type, prefix] of [
     ['CAN', 'virtual-can'],
     ['UART', 'virtual-uart'],
   ]) {
     let idx = 1;
-    while (ws.nodes.some((n) => n.device === prefix + ':' + idx)) idx++;
-    devices.push({ type, id: prefix + ':' + idx, label: 'Virtual ' + type + ' ' + idx });
+    while (deviceRoots(prefix + ':' + idx).length) idx++;
+    const name = 'Virtual ' + type + ' ' + idx;
+    devices.push({ id: prefix + ':' + idx, label: name, interfaces: [{ type, key: '', name }] });
   }
+  devices = devices.filter((d) => d.interfaces.some((port) => !inWorkspace(d, port)));
+  if (preselected && !devices.some((d) => d.id === preselected))
+    throw Error('No additional interfaces are available on this device.');
   dialog(
     'add',
-    'Add interface',
-    '<label>Device<select id="newdev">' +
-      devices.map((d) => opt(d.id, d.label, devices[0].id)).join('') +
-      '</select></label>' +
-      nameField('') +
-      '<div id="newopts" class="stack"></div>' +
-      check('monitor', 'Passive') +
+    preselected ? 'Add interfaces' : 'Add device',
+    '<label>Device<select id="newdev"' +
+      (preselected ? ' disabled' : '') +
+      '>' +
+      devices.map((d) => opt(d.id, d.label, preselected || devices[0].id)).join('') +
+      '</select></label><div id="newopts" class="stack"></div>' +
       info.errors.map((e) => '<span class="err">' + esc(e) + '</span>').join(''),
     'Add',
   );
   addOptions();
 }
 function addOptions() {
-  const dev = devices.find((d) => d.id === el('newdev').value);
-  el('custom').value = (dev.name || dev.id).slice(0, 48);
-  el('monitor').disabled = dev.listen_only === false;
-  if (el('monitor').disabled) el('monitor').checked = false;
-  el('newopts').innerHTML = rates({
-    device: dev.id,
-    type: dev.type,
-    rate: dev.type === 'CAN' ? 500000 : 115200,
+  const dev = pickedDevice(),
+    ports = dev.interfaces;
+  if (ports.length === 1) {
+    const port = ports[0];
+    el('newopts').innerHTML =
+      nameField((port.legacy_id ? dev.label : port.name).slice(0, 48)) +
+      rates({ device: dev.id, type: port.type, rate: port.type === 'CAN' ? 500000 : 115200 }) +
+      check('monitor', 'Passive');
+    el('monitor').disabled = port.listen_only === false;
+    if (port.fd === false && el('fd')) el('fd').disabled = true;
+    return;
+  }
+  const current = deviceRoots(dev.id);
+  el('newopts').innerHTML =
+    (current.length ? '' : field('Device name', 'custom', dev.label.slice(0, 48), '', 'maxlength="48"')) +
+    '<div class="flex"><b>Interfaces</b><span class="right small">Rate (bit/s)</span></div>' +
+    ports
+      .map((port, i) => {
+        const used = inWorkspace(dev, port);
+        const checked = !used && !port.optional;
+        return (
+          '<div class="device-option"><label class="check"><input type="checkbox" name="port" value="' +
+          i +
+          '" ' +
+          (used ? 'disabled' : checked ? 'checked' : '') +
+          '>' +
+          esc(port.name) +
+          '</label>' +
+          (used
+            ? '<span class="small">Already added</span>'
+            : '<input id="portRate' +
+              i +
+              '" type="number" min="1" aria-label="' +
+              esc(port.name) +
+              ' rate" value="' +
+              (port.type === 'CAN' ? 500000 : 115200) +
+              '" ' +
+              (checked ? '' : 'disabled') +
+              '>') +
+          '</div>'
+        );
+      })
+      .join('') +
+    (dev.id.startsWith('j2534:')
+      ? '<span class="small">Classic CAN · No hardware listen-only mode. Select 3/11 only if the adapter supports J2534-2. Disconnect the device before switching modes.</span>'
+      : '') +
+    '<span class="small">Interfaces start disconnected. Configure each interface separately after adding it.</span>';
+}
+function manageDevice(id) {
+  managedDevice = id;
+  const roots = deviceRoots(id);
+  dialog(
+    'device',
+    'Device',
+    nameField(deviceName(id)) +
+      '<span class="small" style="overflow-wrap:anywhere">' +
+      esc(id) +
+      '</span>' +
+      roots
+        .map(
+          (n) =>
+            '<div class="device-option"><span>' +
+            esc(n.name) +
+            ' · ' +
+            esc(interfaceName(n)) +
+            '</span><span class="small">' +
+            (connection(n)?.recovering
+              ? 'Recovering'
+              : connection(n)?.connected
+                ? 'Connected'
+                : 'Disconnected') +
+            '</span></div>',
+        )
+        .join('') +
+      '<div class="flex">' +
+      act('device_connect', 'Connect all') +
+      act('device_disconnect', 'Disconnect all') +
+      act('addports', 'Add interfaces…') +
+      '</div>' +
+      act('remove-device', 'Remove device…', 'plain err'),
+    'Save',
+  );
+}
+async function addSelectedPorts(dev, name) {
+  const ports = [...r.querySelectorAll('input[name=port]:checked')].map((input) => {
+    const p = dev.interfaces[Number(input.value)],
+      rate = Number(el('portRate' + input.value).value);
+    if (!Number.isSafeInteger(rate) || rate < 1) throw Error('Enter a positive rate for ' + p.name + '.');
+    return { device: dev.id, interface: p.key, id: uid(), name: p.name, type: p.type, rate };
   });
+  if (!ports.length) throw Error('Select at least one interface.');
+  await commit((w) => {
+    (w.device_names ??= {})[dev.id] = name || w.device_names[dev.id] || dev.label.slice(0, 48);
+    w.nodes.push(...ports);
+  }, ports[0].id);
+  status('Added ' + ports.map((p) => p.name).join(', ') + '. Connect when ready.');
 }
 function addresses(n, bus) {
   return (
@@ -1218,7 +1447,10 @@ function config() {
   const n = selected();
   let s = nameField(n.name);
   if (!n.parent) {
-    s += field('Interface', 'device', n.device) + rates(n);
+    s +=
+      (n.interface || ws.device_names?.[n.device]
+        ? '<span class="small">' + esc(interfaceAddress(n)) + '</span>'
+        : field('Interface', 'device', n.device)) + rates(n);
     if (n.type === 'CAN') {
       const value = n.filters === null ? 'all' : n.filters.length ? 'custom' : 'none';
       s +=
@@ -1350,7 +1582,7 @@ function logger(edit) {
       '" ' +
       (n.sources.includes(i.id) ? 'checked' : '') +
       '>' +
-      esc(i.name) +
+      esc(depth ? i.name : sourceName(i)) +
       '<small>' +
       i.type +
       '</small></label>' +
@@ -1395,14 +1627,20 @@ async function apply() {
     name = el('custom')?.value.trim();
   if (el('custom') && !name) throw Error('Enter a name.');
   if (modal === 'columns') return applyColumns(n);
-  if (modal === 'delete') {
-    const gone = branch(n.id);
+  if (modal === 'device') {
+    await commit((w) => ((w.device_names ??= {})[managedDevice] = name));
+    return;
+  }
+  if (modal === 'delete' || modal === 'delete-device') {
+    const whole = modal === 'delete-device',
+      label = whole ? deviceName(managedDevice) : n.name;
+    const gone = whole ? deviceRoots(managedDevice).flatMap((p) => branch(p.id)) : branch(n.id);
     await commit((w) => {
       w.nodes = w.nodes.filter((a) => !gone.includes(a.id));
       for (const l of w.logs) l.sources = l.sources.filter((i) => !gone.includes(i));
       w.logs = w.logs.filter((l) => l.sources.length);
     }, '');
-    status('Removed ' + n.name);
+    status('Removed ' + label);
     return;
   }
   if (modal === 'logger' || modal === 'editlog') {
@@ -1437,9 +1675,17 @@ async function apply() {
     }
   }
   if (modal === 'add') {
-    const dev = devices.find((i) => i.id === el('newdev').value),
-      id = uid();
-    Object.assign(cfg, { device: dev.id, type: dev.type, id, passive: el('monitor').checked });
+    const dev = pickedDevice();
+    if (dev.interfaces.length > 1) return addSelectedPorts(dev, name);
+    const id = uid(),
+      port = dev.interfaces[0];
+    Object.assign(cfg, {
+      device: dev.id,
+      interface: port.key,
+      type: port.type,
+      id,
+      passive: el('monitor').checked,
+    });
     await commit((w) => w.nodes.push(cfg), id);
     status('Added ' + name + '. Connect when ready.');
     return;
@@ -1503,6 +1749,28 @@ async function action(a, b, e) {
     case 'add':
       await addInterface();
       break;
+    case 'device':
+      manageDevice(b.dataset.device);
+      break;
+    case 'addports':
+      await addInterface(managedDevice);
+      break;
+    case 'device_connect':
+    case 'device_disconnect': {
+      const result = await rpc(a, { device: managedDevice, revision });
+      close();
+      state(result);
+      status(a === 'device_connect' ? 'Device connected' : 'Device disconnected');
+      break;
+    }
+    case 'remove-device':
+      dialog(
+        'delete-device',
+        'Remove ' + deviceName(managedDevice) + '?',
+        '<span>Remove all interfaces, their layers and any logs left without sources?</span>',
+        'Remove',
+      );
+      break;
     case 'transport':
     case 'diagnostic':
       addChild();
@@ -1515,7 +1783,7 @@ async function action(a, b, e) {
       break;
     case 'reset-columns': {
       const labels = columnLabels(n);
-      el('column-list').innerHTML = columnList(labels, defaultColumns(labels));
+      el('column-list').innerHTML = columnList(labels, Object.keys(labels));
       break;
     }
     case 'move-up':
@@ -1564,6 +1832,7 @@ async function action(a, b, e) {
       await commit((w) => (w.clock = w.clock === 'micro' ? 'full' : 'micro'));
       break;
     case 'latest':
+      box.focus({ preventScroll: true });
       latest();
       break;
     case 'send':
@@ -1635,6 +1904,10 @@ r.addEventListener('input', (e) => {
 });
 r.addEventListener('change', (e) => {
   const id = e.target.id;
+  if (e.target.name === 'port') {
+    el('portRate' + e.target.value).disabled = !e.target.checked;
+    return;
+  }
   if (id === 'newdev') {
     addOptions();
     return;

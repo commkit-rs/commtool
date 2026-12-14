@@ -303,6 +303,10 @@
 #ctdesk #ctcount {
   white-space: nowrap;
 }
+#ctdesk #connection:not(:empty) + #ctclock {
+  border-left: 1px solid var(--line);
+  padding-left: 8px;
+}
 #ctdesk .title {
   font-size: 14px;
   margin-right: 5px;
@@ -340,6 +344,28 @@
 #ctdesk .node .nm {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+#ctdesk .node.device {
+  font-weight: 600;
+  border-top: 1px solid var(--line);
+}
+#ctdesk .device-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--rule);
+}
+#ctdesk .device-option .check {
+  min-width: 0;
+  gap: 8px;
+}
+#ctdesk .device-option input:disabled {
+  opacity: 0.6;
+}
+#ctdesk .device-option .small {
+  text-align: right;
 }
 #ctdesk .node.sel {
   background: var(--sel);
@@ -381,12 +407,40 @@
 #ctdesk .heading .small {
   overflow-wrap: anywhere;
 }
+#ctdesk .log-view {
+  position: relative;
+  flex: 1;
+  min-height: 80px;
+}
 #ctdesk .log {
-  height: 312px;
-  flex: 1 0 312px;
+  position: absolute;
+  inset: 0;
   overflow: auto;
   scrollbar-width: thin;
-  position: relative;
+}
+#ctdesk #ctlatest {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--blue);
+  background: var(--paper);
+  box-shadow: 0 2px 6px light-dark(#14263d30, #0008);
+}
+#ctdesk #ctlatest[hidden] {
+  display: none;
+}
+#ctdesk #ctlatest:hover {
+  background: var(--sel);
+  border-color: var(--blue);
+}
+#ctdesk #ctlatest svg {
+  width: 19px;
+  height: 19px;
 }
 #ctdesk .log table {
   border-collapse: separate;
@@ -435,6 +489,15 @@
 }
 #ctdesk .ascii .nonprint {
   color: light-dark(#898e95, #838891);
+}
+#ctdesk .log .payload {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: baseline;
+}
+#ctdesk .log .payload .ascii {
+  white-space: break-spaces;
 }
 #ctdesk .log .chev {
   display: inline-block;
@@ -640,7 +703,7 @@
 #ctdesk .log .num {
   width: 54px;
 }
-#ctdesk .log :is(.data, .ascii):last-child {
+#ctdesk .log td:is(.data, .ascii):last-child {
   width: 100%;
 }
 @container (max-width:815px) {
@@ -716,11 +779,6 @@ body {
   min-width: 0;
 }
 #ctdesk .side {
-  overflow: auto;
-}
-#ctdesk .log {
-  flex: 1;
-  min-height: 80px;
   overflow: auto;
 }
 #ctdesk .log .wrap {

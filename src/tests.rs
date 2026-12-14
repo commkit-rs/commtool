@@ -34,6 +34,60 @@ fn inject(e: &mut Engine, id: &str, data: &str) {
     .unwrap();
 }
 #[test]
+fn multiple_interfaces_share_a_device_and_preserve_sibling_connections() {
+    let mut w = Workspace::demo();
+    let id = "virtual-board:1";
+    w.device_names.insert(id.into(), "Bench module".into());
+    for (index, key) in [(0, "can0"), (4, "can1"), (5, "uart")] {
+        w.nodes[index].device = id.into();
+        w.nodes[index].interface = key.into();
+    }
+    let mut e = Engine::new();
+    let loaded = e.call("workspace_load", json!({"workspace":w})).unwrap();
+    assert_eq!(loaded["workspace"], json!(w));
+    let mut invalid = w.clone();
+    invalid.nodes[4].interface = "can0".into();
+    assert!(invalid.validate().is_err());
+    invalid.nodes[4].interface = "uart".into();
+    assert!(invalid.validate().is_err());
+    invalid.nodes[5].interface = "can2".into();
+    assert!(invalid.validate().is_err());
+    let group = json!({"device":id});
+    let state = e.call("device_connect", group.clone()).unwrap();
+    assert!(
+        state["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["connected"] == true)
+    );
+    let state = e
+        .call("interface_disconnect", json!({"layer":"a"}))
+        .unwrap();
+    assert_eq!(state["buses"][0]["connected"], false);
+    assert_eq!(state["buses"][1]["connected"], true);
+    assert_eq!(state["buses"][2]["connected"], true);
+    e.call(
+        "virtual_receive",
+        json!({"layer":"b","can_id":"123","data":"01"}),
+    )
+    .unwrap();
+    assert_eq!(events(&mut e)[0]["id"], "b");
+    w.nodes[4].rate = 250000;
+    let state = e.call("workspace_apply", json!({"workspace":w})).unwrap();
+    assert_eq!(state["buses"][1]["connected"], false);
+    assert_eq!(state["buses"][2]["connected"], true);
+    e.call("device_connect", group.clone()).unwrap();
+    let state = e.call("device_disconnect", group).unwrap();
+    assert!(
+        state["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["connected"] == false)
+    );
+}
+#[test]
 fn j2534_supports_classic_can_with_passive_children() {
     for device in ["j2534:04.04:Example", "j2534:05.00:Example:Adapter 1"] {
         let mut w = Workspace::demo();
@@ -399,6 +453,16 @@ fn mcp_shares_session_and_isolates_gui_actions() {
         req("tools/call", json!({"name":"load"}))["error"]["code"],
         -32602
     );
+    for method in ["device_disconnect", "device_connect"] {
+        let reply = req(
+            "tools/call",
+            json!({"name":method,"arguments":{"device":"virtual-can:2"}}),
+        );
+        assert_eq!(reply["result"]["isError"], false);
+        let state = c.call("workspace_state", json!({})).unwrap();
+        assert_eq!(state["buses"][0]["connected"], true);
+        assert_eq!(state["buses"][1]["connected"], method == "device_connect");
+    }
     let reply = req(
         "tools/call",
         json!({"name":"send","arguments":{"layer":"d","data":"3E 00"}}),

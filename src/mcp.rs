@@ -15,8 +15,31 @@ fn tools() -> Vec<Value> {
     let sid = json!({"type":"string","description":"Two hexadecimal SID digits"});
     let fields = json!({"type":"array","items":hex,"description":"Hex fields in services order. Use an empty string for an omitted optional field."});
     add(
+        "devices",
+        "Discover devices with independent interfaces. Use the id as device and an interface key as interface. Optional channels require vendor support.",
+        json!({}),
+        &[],
+    );
+    for (name, desc) in [
+        (
+            "device_connect",
+            "Connect all configured interfaces on one device. Existing connections are preserved if any open fails.",
+        ),
+        (
+            "device_disconnect",
+            "Disconnect all interfaces on a device and cancel their pending work.",
+        ),
+    ] {
+        add(
+            name,
+            desc,
+            json!({"device":{"type":"string","description":"Device ID from devices or a workspace root"},"revision":number}),
+            &["device"],
+        );
+    }
+    add(
         "interfaces",
-        "Enumerate physical devices without opening them.",
+        "List standalone interface addresses. Use devices for multi-interface hardware.",
         json!({}),
         &[],
     );
@@ -29,7 +52,7 @@ fn tools() -> Vec<Value> {
     add(
         "workspace_apply",
         "Apply a complete v1 workspace with optimistic revision check. New or physically changed devices start disconnected. Use the current workspace as template.",
-        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. CAN/UART nodes use device and rate. ISO-TP uses parent, tx and rx. COBS and UDS use parent. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
+        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses parent, tx and rx. COBS and UDS use parent. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
         &["workspace", "revision"],
     );
     for (name, desc) in [

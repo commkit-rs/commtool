@@ -27,6 +27,7 @@ pub struct Bus {
     pub channels: Vec<Channel>,
     pub filters: Option<Bank>,
     port: Option<Port>,
+    lease: Option<crate::io::Lease>,
     flight: Option<Flight>,
     raw: VecDeque<Packet>,
     next: usize,
@@ -50,6 +51,7 @@ impl Bus {
             filters,
             channels,
             port: None,
+            lease: None,
             flight: None,
             raw: VecDeque::new(),
             next: 0,
@@ -72,6 +74,7 @@ impl Bus {
     pub fn same_device(&self, other: &Self) -> bool {
         let (a, b) = (&self.cfg, &other.cfg);
         a.device == b.device
+            && a.interface == b.interface
             && a.rate == b.rate
             && a.passive == b.passive
             && a.fd == b.fd
@@ -100,6 +103,7 @@ impl Bus {
         self.fault_at = old.fault_at;
         self.error_passive = old.error_passive;
         self.port = old.port.take();
+        self.lease = old.lease.take();
         for new in &mut self.channels {
             if let Some(previous) = old
                 .channels
@@ -111,15 +115,16 @@ impl Bus {
         }
         Ok(())
     }
-    pub fn open(&mut self) -> Result<()> {
+    pub fn open(&mut self, devices: &mut crate::io::Devices, extended: bool) -> Result<()> {
         if self.online() {
             return Ok(());
         }
-        let mut port = Port::open(&self.cfg)?;
+        let (mut port, lease) = Port::open(&self.cfg, devices, extended)?;
         if let Some(bank) = &self.filters {
             bank.install(&mut port)?
         }
         self.port = Some(port);
+        self.lease = Some(lease);
         self.error = None;
         Ok(())
     }
@@ -128,6 +133,7 @@ impl Bus {
         self.error_passive = false;
         self.check_at = 0;
         self.port = None;
+        self.lease = None;
         self.flight = None;
         self.error = reason;
         self.raw.clear();

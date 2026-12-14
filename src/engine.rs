@@ -16,6 +16,7 @@ use std::{
 pub struct Engine {
     pub ws: Workspace,
     buses: Vec<Bus>,
+    devices: crate::io::Devices,
     revision: u64,
     next_request: u64,
     trace: Trace,
@@ -30,6 +31,7 @@ impl Engine {
         Self {
             ws: Workspace::default(),
             buses: vec![],
+            devices: Default::default(),
             revision: 0,
             next_request: 0,
             trace: Trace::new(),
@@ -96,6 +98,44 @@ impl Engine {
             }
         }
         did_work
+    }
+    fn connect(&mut self, idx: usize) -> Result<()> {
+        let id = &self.buses[idx].cfg.device;
+        let extended = id.starts_with("j2534:")
+            && self
+                .buses
+                .iter()
+                .any(|bus| bus.cfg.device == *id && !bus.cfg.interface.is_empty());
+        let bus = &mut self.buses[idx];
+        bus.open(&mut self.devices, extended)
+            .inspect_err(|e| bus.error = Some(e.clone()))
+    }
+    fn set_device(&mut self, id: &str, connect: bool) -> Result<()> {
+        let indices = self
+            .buses
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (b.cfg.device == id).then_some(i))
+            .collect::<Vec<_>>();
+        if indices.is_empty() {
+            return Err("Unknown workspace device".into());
+        }
+        let mut opened: Vec<usize> = vec![];
+        for i in indices {
+            if !connect {
+                self.buses[i].disconnect(None);
+            } else if !self.buses[i].online() {
+                if let Err(e) = self.connect(i) {
+                    // Leave previously running siblings and their requests intact.
+                    for j in opened {
+                        self.buses[j].disconnect(None);
+                    }
+                    return Err(format!("{}: {e}", self.buses[i].cfg.name));
+                }
+                opened.push(i);
+            }
+        }
+        Ok(())
     }
     fn state(&self, revision: Option<u64>) -> Value {
         let now = self.trace.now();
@@ -170,9 +210,13 @@ impl Engine {
             }
             "demo" => {
                 self.configure(Workspace::demo(), true)?;
-                for b in &mut self.buses {
-                    b.open()?
+                for i in 0..self.buses.len() {
+                    self.connect(i)?
                 }
+                Ok(self.state(None))
+            }
+            "device_connect" | "device_disconnect" => {
+                self.set_device(string(&a, "device")?, method == "device_connect")?;
                 Ok(self.state(None))
             }
             "interface_connect" | "interface_disconnect" => {
@@ -180,14 +224,10 @@ impl Engine {
                     return Err("Specify the physical interface ID".into());
                 }
                 let idx = self.index(id)?;
-                let bus = &mut self.buses[idx];
                 if method == "interface_connect" {
-                    if let Err(e) = bus.open() {
-                        bus.error = Some(e.clone());
-                        return Err(e);
-                    }
+                    self.connect(idx)?;
                 } else {
-                    bus.disconnect(None)
+                    self.buses[idx].disconnect(None)
                 }
                 Ok(self.state(None))
             }
@@ -246,6 +286,7 @@ impl Engine {
             }
             "sync" => {
                 let mut state = self.state(revision);
+                state["timestamp_us"] = json!(self.trace.timestamp_us());
                 let ids = serde_json::from_value(a["layers"].clone()).map_err(|e| e.to_string())?;
                 state["view"] = self.trace.summary(ids, a["anchor"].as_u64().unwrap_or(0));
                 Ok(state)
@@ -305,7 +346,7 @@ impl Client {
     }
     pub fn call(&self, method: &str, args: Value) -> Result<Value> {
         match method {
-            "interfaces" => return Ok(crate::io::discover()),
+            "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
             "services" => return Ok(uds::catalog()),
             "encode" => {
                 return Ok(

@@ -27,6 +27,8 @@ pub struct Layer {
     pub parent: String,
     pub passive: bool,
     pub device: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub interface: String,
     pub rate: u32,
     pub fd: bool,
     pub data_rate: u32,
@@ -47,6 +49,7 @@ impl Default for Layer {
             parent: String::new(),
             passive: false,
             device: String::new(),
+            interface: String::new(),
             rate: 500000,
             fd: false,
             data_rate: 2000000,
@@ -91,6 +94,8 @@ pub struct Workspace {
     pub name: String,
     pub nodes: Vec<Layer>,
     pub logs: Vec<Logger>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_names: BTreeMap<String, String>,
     #[serde(default)]
     pub clock: String,
     // View-only settings stay outside Layer so changing them leaves active links alone.
@@ -104,6 +109,7 @@ impl Default for Workspace {
             name: "Untitled".into(),
             nodes: vec![],
             logs: vec![],
+            device_names: BTreeMap::new(),
             clock: "full".into(),
             columns: BTreeMap::new(),
         }
@@ -189,17 +195,30 @@ impl Workspace {
                 return Err(format!("Invalid column selection for {id}"));
             }
         }
-        let mut devices = HashSet::new();
+        let mut interfaces = HashSet::new();
+        let mut devices = BTreeMap::new();
         let mut routes = HashSet::new();
         for l in &self.nodes {
+            if !matches!(l.kind, Can | Uart) && (!l.interface.is_empty() || !l.device.is_empty()) {
+                return Err("Only an interface can reference hardware".into());
+            }
             match l.kind {
                 Can | Uart => {
                     if !l.parent.is_empty()
                         || l.device.is_empty()
                         || l.rate == 0
-                        || !devices.insert(l.device.to_ascii_lowercase())
+                        || !interfaces.insert((&l.device, &l.interface))
                     {
-                        return Err("Use one interface per device with a positive bit rate".into());
+                        return Err(
+                            "Each device interface needs a unique address and positive bit rate"
+                                .into(),
+                        );
+                    }
+                    if devices
+                        .insert(l.device.to_ascii_lowercase(), &l.device)
+                        .is_some_and(|id| id != &l.device)
+                    {
+                        return Err("Inconsistent device ID casing".into());
                     }
                     let (provider, addr) =
                         l.device.split_once(':').ok_or("Missing device provider")?;
@@ -207,12 +226,29 @@ impl Workspace {
                         || !matches!(
                             (provider, l.kind),
                             ("virtual-can", Can)
+                                | ("virtual-board", Can | Uart)
                                 | ("virtual-uart", Uart)
                                 | ("uart", Uart)
                                 | ("socketcan" | "peak-can" | "j2534", Can)
                         )
                     {
                         return Err("Incompatible interface provider".into());
+                    }
+                    let valid = match provider {
+                        "virtual-board" => matches!(
+                            (l.kind, l.interface.as_str()),
+                            (Can, "can0" | "can1" | "can2") | (Uart, "uart")
+                        ),
+                        "j2534" => matches!(l.interface.as_str(), "" | "3/11"),
+                        "peak-can" if addr.starts_with("guid:") => l
+                            .interface
+                            .strip_prefix("can")
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .is_some_and(|v| l.interface == format!("can{v}")),
+                        _ => l.interface.is_empty(),
+                    };
+                    if !valid {
+                        return Err(format!("Invalid interface on {}", l.device));
                     }
                     if provider == "j2534" && (l.fd || l.passive) {
                         return Err("J2534 supports Classic CAN without hardware listen-only. Set individual transports to passive for monitoring.".into());
@@ -261,6 +297,14 @@ impl Workspace {
                         return Err("Check UDS timers and tester present bytes".into());
                     }
                 }
+            }
+        }
+        for (id, name) in &self.device_names {
+            if devices.get(&id.to_ascii_lowercase()) != Some(&id)
+                || name.trim().is_empty()
+                || name.len() > 160
+            {
+                return Err("Invalid device name or unknown device".into());
             }
         }
         for l in &self.logs {

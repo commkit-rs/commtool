@@ -207,6 +207,13 @@ pub mod tests {
         let mut data = vec![];
         let mut workspace = Workspace::demo();
         workspace
+            .device_names
+            .insert("virtual-board:1".into(), "Bench module".into());
+        for (index, key) in [(0, "can0"), (4, "can1"), (5, "uart")] {
+            workspace.nodes[index].device = "virtual-board:1".into();
+            workspace.nodes[index].interface = key.into();
+        }
+        workspace
             .columns
             .insert("l1".into(), vec![crate::config::Column::Ascii]);
         write_log(&mut data, workspace.clone(), &snapshot).unwrap();

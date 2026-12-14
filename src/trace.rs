@@ -92,6 +92,9 @@ impl Trace {
     pub fn now(&self) -> u64 {
         self.origin.elapsed().as_micros() as u64
     }
+    pub fn timestamp_us(&self) -> u64 {
+        self.epoch + self.now()
+    }
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -152,7 +155,7 @@ impl Trace {
     ) -> u64 {
         self.push(Event {
             seq: self.seq + 1,
-            time: self.epoch + self.now(),
+            time: self.timestamp_us(),
             id: id.into(),
             dir: dir.into(),
             data: hex(data),
@@ -173,7 +176,7 @@ impl Trace {
         };
         self.push(Event {
             seq: self.seq + 1,
-            time: self.epoch + self.now(),
+            time: self.timestamp_us(),
             id: id.into(),
             dir: dir.into(),
             data: hex(p.data()),

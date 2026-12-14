@@ -7,7 +7,7 @@ description = "Desktop communications workbench and MCP server for commkit"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tao", "dep:wry", "dep:rfd"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource"]
 
 [dependencies]
 commkit = { path = "../commkit" }
@@ -30,3 +30,8 @@ commkit-hal-j2534 = { path = "../commkit-hal-j2534" }
 tao = { version = "0.34", optional = true }
 wry = { version = "0.53", optional = true }
 rfd = { version = "0.15", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+ico = { version = "0.4", optional = true }
+resvg = { version = "0.45", default-features = false, optional = true }
+winresource = { version = "0.1", default-features = false, optional = true }

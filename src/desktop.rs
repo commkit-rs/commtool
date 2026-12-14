@@ -2,10 +2,11 @@ use crate::{Result, engine::Client, logfile, read_workspace};
 use serde_json::{Value, json};
 use std::{path::Path, sync::mpsc, thread};
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    window::{Icon, WindowBuilder},
 };
 use wry::WebViewBuilder;
 
@@ -16,6 +17,7 @@ fn html() -> String {
         }
     }
     let icons = icons!(
+        "device",
         "interface",
         "transport",
         "diagnostics",
@@ -25,6 +27,7 @@ fn html() -> String {
         "remove",
         "expand",
         "collapse",
+        "arrow-down",
         "close",
         "icon"
     );
@@ -125,6 +128,11 @@ fn configuration_file_roundtrip() {
     let mut ws = json!(crate::config::Workspace::demo());
     save_workspace(&path, &ws).unwrap();
     ws["nodes"][0]["rate"] = json!(250000);
+    ws["device_names"] = json!({"virtual-board:1":"Bench module"});
+    for (index, key) in [(0, "can0"), (4, "can1"), (5, "uart")] {
+        ws["nodes"][index]["device"] = json!("virtual-board:1");
+        ws["nodes"][index]["interface"] = json!(key);
+    }
     ws["columns"] = json!({"a":["time","id","ascii","hex"],"#all":["layer","ascii"]});
     save_workspace(&path, &ws).unwrap();
     let config = read_workspace(&path).unwrap();
@@ -132,6 +140,7 @@ fn configuration_file_roundtrip() {
     assert_eq!(config["nodes"], ws["nodes"]);
     assert_eq!(config["logs"], ws["logs"]);
     assert_eq!(config["columns"], ws["columns"]);
+    assert_eq!(config["device_names"], ws["device_names"]);
 }
 pub fn run(client: Client) -> Result<()> {
     use tao::platform::run_return::EventLoopExtRunReturn;
@@ -142,9 +151,14 @@ pub fn run(client: Client) -> Result<()> {
         builder.with_any_thread(true);
     }
     let mut event_loop = builder.build();
+    let app_icon = |size| {
+        Icon::from_resource(1, Some(PhysicalSize::new(size, size))).map_err(|e| e.to_string())
+    };
     let window = WindowBuilder::new()
         .with_visible(!cfg!(test))
         .with_title("Commtool")
+        .with_window_icon(Some(app_icon(32)?))
+        .with_taskbar_icon(Some(app_icon(64)?))
         .with_inner_size(LogicalSize::new(1180., 770.))
         .with_min_inner_size(LogicalSize::new(800., 620.))
         .build(&event_loop)
@@ -200,17 +214,25 @@ pub fn run(client: Client) -> Result<()> {
     const report=args=>window.ipc.postMessage(JSON.stringify({method:'desktop_report',args,id:98764}));
     try {
         await wait(()=>node('d'));
+        const clock=()=>q('clock').textContent;
+        const first=clock();
+        if(!/^\d{2}:\d{2}:\d{2}\.\d{6}$/.test(first)) throw Error('Invalid trace clock: '+first);
+        await wait(()=>clock()!==first);
+        if(!retained){
+            await action('time');
+            await wait(()=>/^\d{2}:\d{2}:\d{8}$/.test(clock()));
+            await action('time');
+        }
         if(retained===500000){
             select('l1');
             await wait(()=>total===500000 && box.querySelector('[data-row="500000"]'));
-            chooseColumns();
-            el('show-ascii').click();
-            await apply();
-            if(box.querySelector('.ascii')?.textContent!=='........') throw Error('ASCII data missing');
+            if(box.querySelector('td.ascii')?.textContent!=='........') throw Error('Default ASCII data missing');
             const dom=box.querySelectorAll('[data-row]').length;
             const height=box.querySelector('[data-row]').getBoundingClientRect().height;
             report({dom,height,scrollHeight:box.scrollHeight});
             if(dom>256 || height!==rowHeight) throw Error('Row layout');
+            const jump=q('latest');
+            if(jump.offsetWidth) throw Error('Jump button shown while following');
             const then=performance.now();
             box.scrollTop=250000*rowHeight;
             await wait(()=>box.querySelector('[data-row="250001"]'));
@@ -218,14 +240,21 @@ pub fn run(client: Client) -> Result<()> {
             const top=row.getBoundingClientRect().top-box.getBoundingClientRect().top;
             report({middleMs:performance.now()-then,top});
             if(top<24 || top>36) throw Error('Middle row misaligned');
+            const rect=jump.getBoundingClientRect(), viewport=box.getBoundingClientRect();
+            if(!jump.querySelector('svg') || !rect.width || rect.width!==rect.height ||
+               viewport.bottom-rect.bottom!==16 || viewport.right-rect.right!==16 ||
+               !jump.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2)))
+                throw Error('Jump button not visible at bottom right');
             await rpc('virtual_receive',{layer:'a',can_id:'123',data:'01 02'});
             await wait(()=>total===500001);
             const same=box.querySelector('[data-row="250001"]');
             if(following || !same || same.getBoundingClientRect().top-box.getBoundingClientRect().top!==top) throw Error('Scroll position lost on receive');
             box.scrollTop=0;
             await wait(()=>box.querySelector('[data-row="1"]'));
-            latest();
+            if(jump.getBoundingClientRect().top!==rect.top) throw Error('Jump button moved with rows');
+            jump.click();
             await wait(()=>box.querySelector('[data-row="500001"]'));
+            if(!following || jump.offsetWidth || !atBottom()) throw Error('Jump did not resume autoscroll');
             await rpc('virtual_receive',{layer:'a',can_id:'123',data:'3C 20 2E 00 7F 80 FF 7E'});
             await wait(()=>box.querySelector('[data-row="500002"]'));
             const ascii=box.querySelector('[data-row="500002"] .ascii');
@@ -234,11 +263,62 @@ pub fn run(client: Client) -> Result<()> {
             if(getComputedStyle(ascii).color===getComputedStyle(ascii.querySelector('.nonprint')).color)
                 throw Error('Placeholder color');
             if(!following || box.scrollHeight-box.clientHeight-box.scrollTop>2) throw Error('Follow stopped');
+            chooseColumns();
+            el('show-ascii').click();
+            await apply();
+            if(box.querySelector('td.ascii')) throw Error('ASCII column still visible');
+            await expand(box.querySelector('[data-row="500002"]'));
+            const detail=box.querySelector('.detail .payload .ascii');
+            if(detail?.textContent!==ascii.textContent || detail.querySelector('.nonprint')?.textContent!=='....')
+                throw Error('Expanded ASCII missing or incorrect');
+            chooseColumns();
+            await action('reset-columns');
+            await apply();
+            if(!box.querySelector('td.ascii') || !box.querySelector('.detail .ascii'))
+                throw Error('Restoring default columns lost ASCII data');
         }
         select('d');
         await send(false);
         await wait(()=>box.querySelector('tr[data-row]:last-child .data')?.textContent.startsWith('62 69 6A'));
-        if(box.querySelector('.ascii')) throw Error('Unexpected column on UDS view');
+        if(!box.querySelector('tr[data-row]:last-child .ascii')?.textContent.startsWith('bij'))
+            throw Error('Default UDS ASCII data missing');
+        await rpc('send',{layer:'d',data:'22 FF FF',revision});
+        await wait(()=>box.querySelector('tr[data-row]:last-child .data')?.textContent==='7F 22 31');
+        const negative=box.querySelector('tr[data-row]:last-child');
+        const reason=negative.querySelector('.label.err');
+        if(reason?.textContent!=='NRC 31 · RequestOutOfRange' || reason.scrollWidth>reason.clientWidth)
+            throw Error('Missing or clipped NRC description');
+        await expand(negative);
+        const payload=box.querySelector('.detail .payload').textContent;
+        if(!payload.includes('22 · ReadDataByIdentifier') || !payload.includes('31 · RequestOutOfRange'))
+            throw Error('Expanded negative response missing service or NRC');
+        if(udsName({data:'7F 22 F1'})!=='NRC F1 · Unknown') throw Error('Unknown NRC lost its code');
+        if(retained<500000){
+            const device='virtual-board:1';
+            await addInterface(device);
+            el('custom').value='Test module';
+            el('portRate1').value='250000';
+            el('newopts').querySelector('[name=port][value="2"]').click();
+            await apply();
+            const roots=()=>deviceRoots(device);
+            if(roots().length!==3||roots()[1].rate!==250000||roots()[2].type!=='UART') throw Error('Device selection');
+            q('tree').querySelector('[data-device]').click();
+            await wait(()=>modal==='device');
+            await action('device_connect');
+            if(!roots().every(n=>connection(n).connected)) throw Error('Device connection');
+            select(roots()[0].id);
+            await action('connect');
+            if(connection(roots()[0]).connected||!connection(roots()[1]).connected) throw Error('Sibling disconnected');
+            await addInterface(device);
+            await apply();
+            if(roots().length!==4||connection(roots()[3]).connected||!connection(roots()[1]).connected) throw Error('Adding sibling');
+            manageDevice(device);
+            await action('device_disconnect');
+            manageDevice(device);
+            await action('remove-device');
+            await apply();
+            if(roots().length||ws.device_names?.[device]||!connection(node('a')).connected) throw Error('Removing module');
+        }
         window.ipc.postMessage(JSON.stringify({method:'desktop_ready',id:98765}));
     } catch(e) {report(String(e))}
  })();

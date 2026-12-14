@@ -33,11 +33,14 @@
   <div class="side" id="cttree"></div>
   <div class="main">
    <div class="heading flex" id="cthead"></div>
-   <div class="log" id="ctlog" aria-label="Time-ordered traffic" tabindex="0"></div>
+   <div class="log-view">
+    <div class="log" id="ctlog" aria-label="Time-ordered traffic" tabindex="0"></div>
+    <button type="button" id="ctlatest" data-do="latest" title="Jump to latest and resume autoscroll" aria-label="Jump to latest and resume autoscroll" aria-controls="ctlog" hidden></button>
+   </div>
    <div id="ctsend"></div>
   </div>
  </div>
- <div class="foot flex small"><span id="ctcount"></span><span class="sep"></span><span id="ctstatus" role="status"></span><span class="right" id="connection"></span><span id="ctclock"></span></div>
+ <div class="foot flex small"><span id="ctcount"></span><span class="sep"></span><span id="ctstatus" role="status"></span><span class="right" id="connection"></span><span class="mono" id="ctclock" title="Live trace clock"></span></div>
  <div id="ctpopup"></div>
 </div>
 <script>const icons=/*ICONS*/;

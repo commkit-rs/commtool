@@ -3,32 +3,65 @@ use crate::{
     config::{Kind, Layer},
 };
 use commkit::ByteTransfer;
-use commkit_hal_desktop::{InterfaceKind, UartDevice};
+use commkit_hal_desktop::{
+    DeviceDescriptor, DeviceManager, InterfaceDescriptor, InterfaceKind, InterfaceLease, UartDevice,
+};
 use commkit_link_can::{CanBusConfig, CanDataLink, CanError, CanFrame, TrackedCan};
-use commkit_link_uart::{UartConfig, UartPacket};
+use commkit_link_uart::{TrackedUart, UartConfig, UartError, UartPacket};
 use serde_json::{Value, json};
 
-pub fn discover() -> Value {
+fn describe(device: &DeviceDescriptor) -> Value {
+    let interfaces = device
+        .interfaces
+        .iter()
+        .filter_map(|i| {
+            let (kind, fd) = match i.kind {
+                InterfaceKind::Can { fd_capable } => ("CAN", fd_capable),
+                InterfaceKind::Uart => ("UART", false),
+                _ => return None,
+            };
+            Some(json!({
+                "key":i.key,"name":i.name,"type":kind,"fd":fd,
+                "listen_only":i.listen_only,"optional":i.optional
+            }))
+        })
+        .collect::<Vec<_>>();
+    json!({"id":device.id,"label":device.name,"interfaces":interfaces})
+}
+
+pub fn discover(grouped: bool) -> Value {
     let info = commkit_hal_desktop::enumerate_interfaces();
     let mut devices = vec![];
     let mut errors = vec![];
     for item in info.interfaces {
-        let kind = match item.kind() {
-            InterfaceKind::Uart => "UART",
-            InterfaceKind::Can { .. } => "CAN",
-            _ => continue,
-        };
-        devices.push(json!({"id":item.id(),"type":kind,"label":item.to_string()}))
+        if grouped {
+            devices.push(describe(&DeviceDescriptor::from(&item)));
+        } else {
+            let kind = match item.kind() {
+                InterfaceKind::Uart => "UART",
+                InterfaceKind::Can { .. } => "CAN",
+                _ => continue,
+            };
+            devices.push(json!({"id":item.id(),"type":kind,"label":item.to_string()}));
+        }
     }
     for e in info.errors {
         errors.push(format!("{}: {}", e.provider, e.source))
     }
     #[cfg(all(windows, target_pointer_width = "64"))]
-    match commkit_hal_peak_can::enumerate() {
+    match commkit_hal_peak_can::devices() {
         Ok(list) => {
-            for i in list {
-                devices
-                    .push(json!({"id":i.id(),"type":"CAN","label":i.to_string(),"fd":i.fd_capable}))
+            for d in list {
+                let mut descriptor = describe(&d.descriptor);
+                for (index, c) in d.channels().iter().enumerate() {
+                    descriptor["interfaces"][index]["legacy_id"] = json!(c.id());
+                    if !grouped {
+                        devices.push(json!({"id":c.id(),"type":"CAN","label":c.to_string(),"fd":c.fd_capable}));
+                    }
+                }
+                if grouped {
+                    devices.push(descriptor);
+                }
             }
         }
         Err(e) => errors.push(format!("PCAN: {e}")),
@@ -37,17 +70,53 @@ pub fn discover() -> Value {
     match commkit_hal_j2534::discover() {
         Ok(scan) => {
             for d in scan.devices {
-                devices.push(json!({
-                    "id":d.id(), "type":"CAN", "name":d.name(), "label":d.to_string(),
-                    "fd":false, "listen_only":false, "available":d.available
-                }));
+                if grouped {
+                    let mut device = describe(&d.descriptor());
+                    device["available"] = json!(d.available);
+                    devices.push(device);
+                } else {
+                    devices.push(json!({
+                        "id":d.id(), "type":"CAN", "name":d.name(), "label":d.to_string(),
+                        "fd":false, "listen_only":false, "available":d.available
+                    }));
+                }
             }
             errors.extend(scan.errors.into_iter().map(|e| format!("J2534: {e}")));
         }
         Err(e) => errors.push(format!("J2534: {e}")),
     }
+    if grouped {
+        let mut interfaces = (0..3)
+            .map(|n| {
+                InterfaceDescriptor::new(
+                    format!("can{n}"),
+                    format!("CAN{n}"),
+                    InterfaceKind::Can { fd_capable: true },
+                )
+            })
+            .collect::<Vec<_>>();
+        interfaces.push(InterfaceDescriptor::new(
+            "uart",
+            "UART",
+            InterfaceKind::Uart,
+        ));
+        devices.push(describe(&DeviceDescriptor {
+            id: "virtual-board:1".into(),
+            name: "Virtual module 1".into(),
+            interfaces,
+        }));
+    }
     json!({"devices":devices,"errors":errors})
 }
+
+pub enum Device {
+    Independent,
+    #[cfg(windows)]
+    J2534(commkit_hal_j2534::Device),
+}
+pub type Devices = DeviceManager<Device>;
+pub type Lease = InterfaceLease<Device>;
+
 #[derive(Clone, Debug)]
 pub enum Packet {
     Frame(CanFrame),
@@ -63,6 +132,20 @@ impl Packet {
 }
 pub trait CanPort: TrackedCan + commkit_link_can::CanFilterBackend {}
 impl<T: TrackedCan + commkit_link_can::CanFilterBackend> CanPort for T {}
+pub trait UartPort: TrackedUart<Packet = UartPacket<4128>> {
+    fn fault(&mut self, error: UartError) -> Fault {
+        Fault::Other(format!("UART: {error:?}"))
+    }
+}
+impl UartPort for UartDevice<4128> {
+    fn fault(&mut self, error: UartError) -> Fault {
+        Fault::Other(
+            self.take_io_error()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| format!("UART: {error:?}")),
+        )
+    }
+}
 #[derive(Debug)]
 pub enum Fault {
     Can(&'static str, CanError),
@@ -81,7 +164,7 @@ type IoResult<T> = std::result::Result<T, Fault>;
 pub enum Port {
     Virtual,
     Can(Box<dyn CanPort>),
-    Uart(Box<UartDevice<4128>>),
+    Uart(Box<dyn UartPort>),
 }
 fn can_config(l: &Layer) -> CanBusConfig {
     CanBusConfig {
@@ -111,7 +194,38 @@ impl Port {
             _ => Ok(()),
         }
     }
-    pub fn open(l: &Layer) -> Result<Self> {
+    pub fn open(l: &Layer, devices: &mut Devices, extended: bool) -> Result<(Self, Lease)> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if l.device.starts_with("peak-can:") {
+            for board in commkit_hal_peak_can::devices().map_err(|e| e.to_string())? {
+                if let Some((key, c)) = board.resolve(&l.device, &l.interface) {
+                    let lease = devices
+                        .acquire(&board.descriptor.id, key, || Ok(Device::Independent))
+                        .map_err(|e| e.to_string())?;
+                    let mut link = commkit_hal_peak_can::CanLink::new(c);
+                    link.open(&can_config(l))
+                        .map_err(|e| format!("PCAN open: {e:?}"))?;
+                    return Ok((Self::Can(Box::new(link)), lease));
+                }
+            }
+            return Err("PCAN device unavailable".into());
+        }
+        #[cfg(not(windows))]
+        let _ = extended;
+        let lease = devices
+            .acquire(&l.device, &l.interface, || {
+                #[cfg(windows)]
+                if l.device.starts_with("j2534:") {
+                    let d = commkit_hal_j2534::CanDevice::from_id(&l.device)?;
+                    return Ok(Device::J2534(commkit_hal_j2534::Device::new(&d, extended)));
+                }
+                Ok(Device::Independent)
+            })
+            .map_err(|e| e.to_string())?;
+        let port = Self::open_channel(l, &lease)?;
+        Ok((port, lease))
+    }
+    fn open_channel(l: &Layer, _lease: &Lease) -> Result<Self> {
         if l.device.starts_with("virtual-") {
             return Ok(Self::Virtual);
         }
@@ -120,16 +234,16 @@ impl Port {
                 .device
                 .strip_prefix("uart:")
                 .ok_or("Invalid UART device")?;
-            return UartDevice::open(port, UartConfig::new_8n1(l.rate))
+            return UartDevice::<4128>::open(port, UartConfig::new_8n1(l.rate))
                 .map(|u| Self::Uart(Box::new(u)))
                 .map_err(|e| e.to_string());
         }
         let cfg = can_config(l);
         #[cfg(windows)]
-        if l.device.starts_with("j2534:") {
-            let device =
-                commkit_hal_j2534::CanDevice::from_id(&l.device).map_err(|e| e.to_string())?;
-            let mut link = commkit_hal_j2534::CanLink::new(&device);
+        if let Device::J2534(device) = _lease.device() {
+            let channel = commkit_hal_j2534::CanChannel::from_key(_lease.key())
+                .ok_or("Invalid J2534 channel")?;
+            let mut link = device.can_link(channel);
             link.open(&cfg).map_err(|e| {
                 format!(
                     "J2534 open: {}",
@@ -143,17 +257,6 @@ impl Port {
         #[cfg(all(windows, target_pointer_width = "32"))]
         if l.device.starts_with("peak-can:") {
             return Err("Use 64-bit Commtool for PCAN-Basic".into());
-        }
-        #[cfg(all(windows, target_pointer_width = "64"))]
-        if l.device.starts_with("peak-can:") {
-            let device = commkit_hal_peak_can::enumerate()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|d| d.id() == l.device)
-                .ok_or("PCAN device unavailable")?;
-            let mut link = commkit_hal_peak_can::CanLink::new(&device);
-            link.open(&cfg).map_err(|e| format!("PCAN open: {e:?}"))?;
-            return Ok(Self::Can(Box::new(link)));
         }
         #[cfg(target_os = "linux")]
         if let Some(name) = l.device.strip_prefix("socketcan:") {
@@ -172,10 +275,8 @@ impl Port {
                 c.send_tracked(f).map_err(|e| Fault::Can("send", e))
             }
             (Self::Uart(u), Packet::Bytes(b)) => u
-                .send_packet(
-                    &UartPacket::new(b).map_err(|_| Fault::Other("UART packet too long".into()))?,
-                )
-                .map_err(|e| Fault::Other(e.to_string())),
+                .send(&UartPacket::new(b).map_err(|_| Fault::Other("UART packet too long".into()))?)
+                .map_err(|e| u.fault(e)),
             _ => Err(Fault::Other("Wrong link type".into())),
         }
     }
@@ -183,7 +284,7 @@ impl Port {
         match self {
             Self::Virtual => Ok(true),
             Self::Can(c) => c.poll_tx().map_err(|e| Fault::Can("confirmation", e)),
-            Self::Uart(u) => u.poll_tx().map_err(|e| Fault::Other(e.to_string())),
+            Self::Uart(u) => u.poll_tx().map_err(|e| u.fault(e)),
         }
     }
     pub fn recv(&mut self) -> IoResult<Option<Packet>> {
@@ -194,9 +295,9 @@ impl Port {
                 .map(|p| p.map(Packet::Frame))
                 .map_err(|e| Fault::Can("receive", e)),
             Self::Uart(u) => u
-                .receive_packet()
+                .recv()
                 .map(|p| p.map(|b| Packet::Bytes(b.as_bytes().to_vec())))
-                .map_err(|e| Fault::Other(e.to_string())),
+                .map_err(|e| u.fault(e)),
         }
     }
 }
