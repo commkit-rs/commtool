@@ -6,7 +6,9 @@ use commkit::ByteTransfer;
 use commkit_hal_desktop::{
     DeviceDescriptor, DeviceManager, InterfaceDescriptor, InterfaceKind, InterfaceLease, UartDevice,
 };
-use commkit_link_can::{CanBusConfig, CanDataLink, CanError, CanFrame, TrackedCan};
+#[cfg(any(windows, target_os = "linux"))]
+use commkit_link_can::CanDataLink;
+use commkit_link_can::{CanBusConfig, CanError, CanFrame, TrackedCan};
 use commkit_link_uart::{TrackedUart, UartConfig, UartError, UartPacket};
 use serde_json::{Value, json};
 
@@ -163,6 +165,7 @@ type IoResult<T> = std::result::Result<T, Fault>;
 
 pub enum Port {
     Virtual,
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // No native CAN adapter yet.
     Can(Box<dyn CanPort>),
     Uart(Box<dyn UartPort>),
 }
@@ -238,13 +241,12 @@ impl Port {
                 .map(|u| Self::Uart(Box::new(u)))
                 .map_err(|e| e.to_string());
         }
-        let cfg = can_config(l);
         #[cfg(windows)]
         if let Device::J2534(device) = _lease.device() {
             let channel = commkit_hal_j2534::CanChannel::from_key(_lease.key())
                 .ok_or("Invalid J2534 channel")?;
             let mut link = device.can_link(channel);
-            link.open(&cfg).map_err(|e| {
+            link.open(&can_config(l)).map_err(|e| {
                 format!(
                     "J2534 open: {}",
                     link.load_error()
@@ -262,7 +264,7 @@ impl Port {
         if let Some(name) = l.device.strip_prefix("socketcan:") {
             let mut link = commkit_hal_desktop::socketcan::CanLink::from_name(name)
                 .map_err(|e| e.to_string())?;
-            link.open(&cfg)
+            link.open(&can_config(l))
                 .map_err(|e| format!("SocketCAN open: {e:?}"))?;
             return Ok(Self::Can(Box::new(link)));
         }

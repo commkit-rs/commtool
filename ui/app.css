@@ -19,6 +19,7 @@
   border-radius: 5px;
   font:
     var(--font) / 1.35 'Segoe UI',
+    system-ui,
     sans-serif;
   position: relative;
   overflow: hidden;
@@ -508,7 +509,7 @@
   text-align: right;
 }
 #ctdesk .log .label {
-  font-family: 'Segoe UI', sans-serif;
+  font-family: 'Segoe UI', system-ui, sans-serif;
   font-size: 12px;
 }
 #ctdesk .tx {
@@ -699,6 +700,9 @@
   max-width: 185px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+#ctdesk .log .label.err {
+  max-width: none;
 }
 #ctdesk .log .num {
   width: 54px;

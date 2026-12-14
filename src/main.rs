@@ -7,9 +7,9 @@ mod io;
 mod trace;
 mod uds;
 type Result<T> = std::result::Result<T, String>;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 mod desktop;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 mod logfile;
 mod mcp;
 #[cfg(test)]
@@ -82,13 +82,13 @@ fn run() -> Result<()> {
             }
         });
     }
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     {
         desktop::run(client)
     }
-    #[cfg(not(all(windows, feature = "desktop")))]
+    #[cfg(not(feature = "desktop"))]
     {
-        Err("The desktop feature requires Windows. Use --mcp for headless operation.".into())
+        Err("Built without the desktop feature. Use --mcp for headless operation.".into())
     }
 }
 fn main() -> std::process::ExitCode {

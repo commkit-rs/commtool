@@ -386,6 +386,39 @@ fn diagnostic_deadlines_ignore_unrelated_messages() {
     assert_eq!(ex.expired(5500010), Some("timeout"));
 }
 #[test]
+fn manual_request_gets_next_turn_when_tester_present_is_in_flight() {
+    let mut e = bench();
+    let mut ws = e.ws.clone();
+    ws.nodes[2].interval = 1;
+    ws.nodes[2].message = "3E 00".into();
+    e.configure(ws, false).unwrap();
+    e.call("tester_present", json!({"layer":"d","enabled":true}))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+    e.poll(); // Tester Present submitted, still awaiting TX confirmation.
+    let args = json!({"layer":"d","service":"22","fields":["69 6A"]});
+    let sent = e.call("send", args.clone()).unwrap();
+    let query = json!({"layer":"d","request":sent["request"]});
+    assert_eq!(
+        e.call("request_result", query.clone()).unwrap()["status"],
+        "waiting"
+    );
+    assert_eq!(e.call("send", args).unwrap_err(), "Channel busy");
+    pump(&mut e, 50);
+    assert_eq!(
+        e.call("request_result", query).unwrap()["status"],
+        "positive"
+    );
+    let rows = events(&mut e);
+    let diag: Vec<_> = rows.iter().filter(|r| r["id"] == "d").collect();
+    assert_eq!(diag[0]["note"], "Periodic");
+    assert_eq!(diag[1]["data"], "7E 00");
+    assert_eq!(diag[2]["data"], "22 69 6A");
+    assert_eq!(diag[2]["request"], sent["request"]);
+    assert_eq!(diag[3]["request"], sent["request"]);
+    assert_eq!(diag[4]["note"], "Periodic");
+}
+#[test]
 fn timer_waits_for_outstanding_request() {
     let mut e = bench();
     let mut w = json!(e.ws);

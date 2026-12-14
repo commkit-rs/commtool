@@ -884,8 +884,8 @@ function draft() {
   const n = selected();
   const virtual = root(n)?.device?.startsWith('virtual-');
   return (drafts[n.id] ??= {
-    sid: '22',
-    manual: '22 69 6A',
+    sid: 'raw',
+    manual: virtual ? '22 69 6A' : '',
     values: {},
     data: !virtual
       ? ''
@@ -940,7 +940,7 @@ async function preview() {
     key = ++previewKey;
   if (!target) return;
   try {
-    const data = draft().sid === 'raw' ? asHex(draft().manual) : (await rpc('encode', fields())).data;
+    const data = draft().sid === 'raw' ? asHex(draft().manual, true) : (await rpc('encode', fields())).data;
     if (key !== previewKey) return;
     target.textContent = data;
     target.className = 'mono tx';
@@ -1046,7 +1046,7 @@ function updateTimer() {
     }
   }
   const send = q('send').querySelector('[data-do=send]');
-  if (send) send.disabled = !active(n) || !!ch?.busy;
+  if (send) send.disabled = !active(n) || ch?.can_send === false;
   const start = q('send').querySelector('[data-do=start]');
   if (start) start.disabled = !active(n);
   const virtual = root(n)?.device?.startsWith('virtual-');
@@ -1061,9 +1061,11 @@ function updateTimer() {
             ? 'Disconnected'
             : passive(n)
               ? 'Passive · TX disabled'
-              : ch?.request
-                ? 'Waiting for reply'
-                : 'Connected'));
+              : ch?.queued
+                ? 'Queued behind Tester Present'
+                : ch?.request
+                  ? 'Waiting for reply'
+                  : 'Connected'));
 }
 function render() {
   tree();
@@ -1301,16 +1303,39 @@ async function addInterface(preselected = '') {
     const name = 'Virtual ' + type + ' ' + idx;
     devices.push({ id: prefix + ':' + idx, label: name, interfaces: [{ type, key: '', name }] });
   }
+  const serial = devices.filter((d) => d.id.startsWith('uart:'));
   devices = devices.filter((d) => d.interfaces.some((port) => !inWorkspace(d, port)));
   if (preselected && !devices.some((d) => d.id === preselected))
     throw Error('No additional interfaces are available on this device.');
+  const initial = preselected || devices[0].id;
+  const options = devices
+    .filter((d) => !d.id.startsWith('uart:'))
+    .map((d) => opt(d.id, d.label, initial))
+    .join('');
+  let uart = '';
+  if (!preselected) {
+    const manual = { id: 'uart:', label: 'Enter serial port…', interfaces: [{ type: 'UART', key: '' }] };
+    devices.push(manual);
+    uart =
+      '<optgroup label="UART">' +
+      serial
+        .map((d) =>
+          inWorkspace(d, d.interfaces[0])
+            ? '<option disabled>' + esc(d.interfaces[0].name) + ' (already added)</option>'
+            : opt(d.id, d.label, initial),
+        )
+        .join('') +
+      opt(manual.id, manual.label, initial) +
+      '</optgroup>';
+  }
   dialog(
     'add',
     preselected ? 'Add interfaces' : 'Add device',
     '<label>Device<select id="newdev"' +
       (preselected ? ' disabled' : '') +
       '>' +
-      devices.map((d) => opt(d.id, d.label, preselected || devices[0].id)).join('') +
+      uart +
+      options +
       '</select></label><div id="newopts" class="stack"></div>' +
       info.errors.map((e) => '<span class="err">' + esc(e) + '</span>').join(''),
     'Add',
@@ -1323,10 +1348,13 @@ function addOptions() {
   if (ports.length === 1) {
     const port = ports[0];
     el('newopts').innerHTML =
-      nameField((port.legacy_id ? dev.label : port.name).slice(0, 48)) +
+      (dev.id === 'uart:'
+        ? field('Serial port', 'uartpath', '', '', 'placeholder="COM3 or /dev/ttyUSB0"') +
+          field('Name', 'custom', '', '', 'maxlength="48" placeholder="Use port name"')
+        : nameField((port.legacy_id ? dev.label : port.name).slice(0, 48))) +
       rates({ device: dev.id, type: port.type, rate: port.type === 'CAN' ? 500000 : 115200 }) +
       check('monitor', 'Passive');
-    el('monitor').disabled = port.listen_only === false;
+    el('monitor').disabled = dev.id === 'uart:' || port.listen_only === false;
     if (port.fd === false && el('fd')) el('fd').disabled = true;
     return;
   }
@@ -1624,7 +1652,10 @@ function remove() {
 }
 async function apply() {
   const n = selected(),
-    name = el('custom')?.value.trim();
+    path = el('uartpath')?.value.trim(),
+    serial = /^com\d+$/i.test(path) ? path.toUpperCase() : path,
+    name = el('custom')?.value.trim() || serial?.slice(0, 48);
+  if (el('uartpath') && !serial) throw Error('Enter a serial port.');
   if (el('custom') && !name) throw Error('Enter a name.');
   if (modal === 'columns') return applyColumns(n);
   if (modal === 'device') {
@@ -1680,7 +1711,7 @@ async function apply() {
     const id = uid(),
       port = dev.interfaces[0];
     Object.assign(cfg, {
-      device: dev.id,
+      device: serial ? 'uart:' + serial : dev.id,
       interface: port.key,
       type: port.type,
       id,
@@ -1947,7 +1978,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const key = e.key.toLowerCase();
-  if (e.ctrlKey && ['s', 'o'].includes(key)) {
+  if ((e.ctrlKey || e.metaKey) && ['s', 'o'].includes(key)) {
     e.preventDefault();
     closeMenus();
     attempt(() => changeFile((key === 's' ? 'save' : 'load') + (e.shiftKey ? '_log' : '')));

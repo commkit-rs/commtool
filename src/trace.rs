@@ -58,7 +58,7 @@ impl Capture {
     fn get(&self, i: usize) -> Option<&Event> {
         self.blocks.get(i / BLOCK)?.get(i % BLOCK)
     }
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub fn iter(&self) -> impl Iterator<Item = &Event> {
         self.blocks.iter().flat_map(|b| b.iter())
     }
@@ -103,7 +103,7 @@ impl Trace {
         self.index.clear();
         self.cost = 0
     }
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub fn resume(&mut self) {
         if let Some(last) = self.capture.blocks.back().and_then(|b| b.last()) {
             self.epoch = self.epoch.max(last.time);

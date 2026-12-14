@@ -47,6 +47,11 @@ enum Framing {
     Serial(Serial),
 }
 
+struct PendingSend {
+    data: Vec<u8>,
+    exchange: Option<Exchange>,
+}
+
 pub struct Channel {
     pub layer: Layer,
     pub diag: Option<Layer>,
@@ -57,6 +62,7 @@ pub struct Channel {
     tx_frames: Vec<u64>,
     rx_frames: Vec<u64>,
     outstanding: Option<Exchange>,
+    deferred: Option<PendingSend>,
     pub timer: Option<u64>,
     pub results: VecDeque<Value>,
     responses: VecDeque<(u64, Vec<u8>)>,
@@ -90,16 +96,32 @@ impl Channel {
             tx_frames: vec![],
             rx_frames: vec![],
             outstanding: None,
+            deferred: None,
             timer: None,
             results: VecDeque::new(),
             responses: VecDeque::new(),
         })
     }
-    pub fn busy(&self) -> bool {
+    fn in_flight(&self) -> bool {
         self.tx.is_some() || self.outstanding.is_some()
+    }
+    pub fn busy(&self) -> bool {
+        self.in_flight() || self.deferred.is_some()
+    }
+    fn can_send(&self) -> bool {
+        self.deferred.is_none()
+            && (!self.in_flight() || self.outstanding.as_ref().is_some_and(|x| x.periodic))
     }
     pub fn request(&self) -> Option<u64> {
         self.outstanding.as_ref().map(|x| x.id)
+    }
+    pub fn waiting(&self, id: u64) -> bool {
+        self.request() == Some(id)
+            || self
+                .deferred
+                .as_ref()
+                .and_then(|send| send.exchange.as_ref())
+                .is_some_and(|ex| ex.id == id)
     }
     pub fn tx_timeout(&self) -> u64 {
         match &self.framing {
@@ -120,56 +142,89 @@ impl Channel {
         self.tx_frames.clear();
         self.rx_frames.clear();
         trace.record(&self.layer.id, "ERR", &[], &[], reason, self.request());
-        self.complete("transport_error", &[], Some(reason), trace);
+        if let Some(ex) = self.outstanding.take() {
+            self.record_result(ex, "transport_error", &[], Some(reason), trace);
+        }
+        if let Some(send) = self.deferred.take() {
+            self.fail_deferred(send.exchange, reason, trace);
+        }
+    }
+    fn fail_deferred(&mut self, exchange: Option<Exchange>, reason: &str, trace: &mut Trace) {
+        let note = format!("Queued send failed: {reason}");
+        trace.error(&self.layer.id, &note);
+        if let Some(ex) = exchange {
+            self.record_result(ex, "transport_error", &[], Some(&note), trace);
+        }
     }
     pub fn status(&self, now: u64) -> Value {
-        json!({"id":self.layer.id,"diag":self.diag.as_ref().map(|d|&d.id),"busy":self.busy(),"request":self.request(),"last":self.results.back(),"remaining_ms":self.timer.map(|t|t.saturating_sub(now)/1000)})
+        json!({
+            "id": self.layer.id, "diag": self.diag.as_ref().map(|d| &d.id),
+            "busy": self.busy(), "can_send": self.can_send(), "queued": self.deferred.is_some(),
+            "request": self.request(), "last": self.results.back(),
+            "remaining_ms": self.timer.map(|t| t.saturating_sub(now)/1000)
+        })
     }
     pub fn start(&mut self, data: Vec<u8>, exchange: Option<Exchange>) -> Result<()> {
         if self.passive || exchange.is_some() && self.diag.as_ref().is_none_or(|d| d.passive) {
             return Err("Passive endpoint".into());
         }
-        if self.busy() {
+        if !self.can_send() {
             return Err("Channel busy".into());
         }
         if data.is_empty() || data.len() > 4095 {
             return Err("Expected 1–4095 bytes".into());
         }
+        // Reserve one turn behind Tester Present without changing its response matching.
+        if self.outstanding.is_some() {
+            self.deferred = Some(PendingSend { data, exchange });
+            return Ok(());
+        }
+        self.write(data)?;
+        self.outstanding = exchange;
+        Ok(())
+    }
+    fn write(&mut self, data: Vec<u8>) -> Result<()> {
         match &mut self.framing {
             Framing::Iso(c) => c.host.write(&data).map_err(|e| format!("ISO-TP: {e:?}"))?,
             Framing::Serial(s) => s.queued = Some(cobs(&data)),
         }
         self.tx_frames.clear();
         self.tx = Some(data);
-        self.outstanding = exchange;
         Ok(())
     }
     fn finish(&mut self, status: &str, reply: &[u8], trace: &mut Trace) {
-        self.complete(status, reply, None, trace);
-    }
-    fn complete(&mut self, status: &str, reply: &[u8], error: Option<&str>, trace: &mut Trace) {
         if let Some(ex) = self.outstanding.take() {
-            let mut result = ex.result(status, reply);
-            if let Some(reason) = error {
-                result["error"] = json!(reason);
-                if ex.periodic {
-                    self.timer = None;
-                }
+            self.record_result(ex, status, reply, None, trace);
+        }
+    }
+    fn record_result(
+        &mut self,
+        ex: Exchange,
+        status: &str,
+        reply: &[u8],
+        error: Option<&str>,
+        trace: &mut Trace,
+    ) {
+        let mut result = ex.result(status, reply);
+        if let Some(reason) = error {
+            result["error"] = json!(reason);
+            if ex.periodic {
+                self.timer = None;
             }
-            if !matches!(status, "positive" | "negative" | "suppressed") {
-                trace.record(
-                    &self.diag.as_ref().unwrap().id,
-                    "ERR",
-                    reply,
-                    &[],
-                    error.unwrap_or(status),
-                    Some(ex.id),
-                );
-            }
-            self.results.push_back(result);
-            if self.results.len() > 64 {
-                self.results.pop_front();
-            }
+        }
+        if !matches!(status, "positive" | "negative" | "suppressed") {
+            trace.record(
+                &self.diag.as_ref().unwrap().id,
+                "ERR",
+                reply,
+                &[],
+                error.unwrap_or(status),
+                Some(ex.id),
+            );
+        }
+        self.results.push_back(result);
+        if self.results.len() > 64 {
+            self.results.pop_front();
         }
     }
     fn tx_completed(&mut self, trace: &mut Trace) {
@@ -252,7 +307,15 @@ impl Channel {
         if let Some(s) = self.outstanding.as_ref().and_then(|x| x.expired(now)) {
             self.finish(s, &[], trace)
         }
-        if self.timer.is_some_and(|v| v <= now) && !self.busy() {
+        if self.in_flight() {
+            return;
+        }
+        if let Some(send) = self.deferred.take() {
+            match self.write(send.data) {
+                Ok(()) => self.outstanding = send.exchange,
+                Err(reason) => self.fail_deferred(send.exchange, &reason, trace),
+            }
+        } else if self.timer.is_some_and(|v| v <= now) {
             let d = self.diag.as_ref().unwrap();
             self.timer = Some(now + u64::from(d.interval) * 1000);
             *next_request += 1;

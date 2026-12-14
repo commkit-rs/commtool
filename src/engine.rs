@@ -275,7 +275,7 @@ impl Engine {
             "request_result" => {
                 let request = a["request"].as_u64().ok_or("Missing request")?;
                 let ch = self.channel(id)?;
-                if ch.request() == Some(request) {
+                if ch.waiting(request) {
                     return Ok(json!({"request":request,"status":"waiting"}));
                 }
                 ch.results
@@ -370,7 +370,7 @@ impl Client {
             .map_err(|_| "Session closed")?;
         rx.recv().map_err(|_| "Session closed")?
     }
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub fn snapshot(&self, revision: u64) -> Result<(Workspace, crate::trace::Capture)> {
         self.execute(move |e| {
             if e.revision != revision {
@@ -379,7 +379,7 @@ impl Client {
             Ok((e.ws.clone(), e.trace.capture.clone()))
         })
     }
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub fn restore(
         &self,
         revision: u64,

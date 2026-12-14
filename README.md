@@ -1,5 +1,12 @@
 # Commtool
 
-Commtool is a Windows desktop app and MCP server for [commkit](https://github.com/commkit-rs/commkit). Use it to send and log CAN and UART traffic, work with ISO-TP and COBS, and run UDS diagnostics.
+Commtool is a desktop (Windows/Linux/macOS) tool for the [commkit-rs](https://github.com/commkit-rs) Rust-based communication framework. You can open communication channels, transport protocols, and diagnostic interfaces from one UI. Configurations and logs can be saved and loaded, or logs can be exported to other tool formats.
 
-Run `cargo run -- --demo` to try the virtual bench without hardware. Use `commtool.exe --mcp` for a stdio MCP server or add `--gui` to share the session with the desktop app.
+All commkit-rs desktop-capable hardware is supported, and all commkit-rs transport/diagnostic protocols are supported.
+
+![Commtool desktop interface](resources/screenshot.png)
+
+- GUI: `cargo run`
+- Demo: `cargo run -- --demo`
+- MCP: `commtool.exe --mcp`
+- MCP + GUI: `commtool.exe --mcp --gui`

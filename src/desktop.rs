@@ -2,11 +2,10 @@ use crate::{Result, engine::Client, logfile, read_workspace};
 use serde_json::{Value, json};
 use std::{path::Path, sync::mpsc, thread};
 use tao::{
-    dpi::{LogicalSize, PhysicalSize},
+    dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
-    window::{Icon, WindowBuilder},
+    window::WindowBuilder,
 };
 use wry::WebViewBuilder;
 
@@ -31,10 +30,13 @@ fn html() -> String {
         "close",
         "icon"
     );
-    include_str!("../ui/index.html")
+    let page = include_str!("../ui/index.html")
         .replace("/*STYLE*/", include_str!("../ui/app.css"))
         .replace("/*ICONS*/", &icons.to_string())
-        .replace("/*SCRIPT*/", include_str!("../ui/app.js"))
+        .replace("/*SCRIPT*/", include_str!("../ui/app.js"));
+    #[cfg(target_os = "macos")]
+    let page = page.replace("Ctrl+", "⌘+");
+    page
 }
 fn dispatch(client: &Client, method: &str, args: Value) -> Result<Value> {
     let (label, ext) = match method {
@@ -144,21 +146,42 @@ fn configuration_file_roundtrip() {
 }
 pub fn run(client: Client) -> Result<()> {
     use tao::platform::run_return::EventLoopExtRunReturn;
-    let mut builder = EventLoopBuilder::<String>::with_user_event();
-    #[cfg(test)]
+    let mut event_loop = EventLoopBuilder::<String>::with_user_event();
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     {
+        #[cfg(target_os = "linux")]
+        use tao::platform::unix::EventLoopBuilderExtUnix;
+        #[cfg(windows)]
         use tao::platform::windows::EventLoopBuilderExtWindows;
-        builder.with_any_thread(true);
+        event_loop.with_any_thread(true);
     }
-    let mut event_loop = builder.build();
-    let app_icon = |size| {
-        Icon::from_resource(1, Some(PhysicalSize::new(size, size))).map_err(|e| e.to_string())
+    let mut event_loop = event_loop.build();
+    let builder = WindowBuilder::new();
+    #[cfg(windows)]
+    let builder = {
+        use tao::{
+            dpi::PhysicalSize,
+            platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+            window::Icon,
+        };
+        let icon = |size| {
+            Icon::from_resource(1, Some(PhysicalSize::new(size, size))).map_err(|e| e.to_string())
+        };
+        builder
+            .with_window_icon(Some(icon(32)?))
+            .with_taskbar_icon(Some(icon(64)?))
     };
-    let window = WindowBuilder::new()
-        .with_visible(!cfg!(test))
+    #[cfg(target_os = "linux")]
+    let builder = {
+        let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/commkit.rgba"));
+        let icon =
+            tao::window::Icon::from_rgba(rgba.to_vec(), 64, 64).map_err(|e| e.to_string())?;
+        builder.with_window_icon(Some(icon))
+    };
+    let window = builder
+        // WebKitGTK pauses animation frames for unmapped windows.
+        .with_visible(!cfg!(all(test, windows)))
         .with_title("Commtool")
-        .with_window_icon(Some(app_icon(32)?))
-        .with_taskbar_icon(Some(app_icon(64)?))
         .with_inner_size(LogicalSize::new(1180., 770.))
         .with_min_inner_size(LogicalSize::new(800., 620.))
         .build(&event_loop)
@@ -173,7 +196,7 @@ pub fn run(client: Client) -> Result<()> {
             let method = value["method"].as_str().unwrap_or_default();
             #[cfg(test)]
             if method == "desktop_report" {
-                eprintln!("WebView2 {}", value["args"]);
+                eprintln!("WebView {}", value["args"]);
             }
             let file_op = matches!(
                 method,
@@ -278,6 +301,7 @@ pub fn run(client: Client) -> Result<()> {
                 throw Error('Restoring default columns lost ASCII data');
         }
         select('d');
+        if(el('service').value!=='raw' || !el('manual')) throw Error('Expected manual UDS entry');
         await send(false);
         await wait(()=>box.querySelector('tr[data-row]:last-child .data')?.textContent.startsWith('62 69 6A'));
         if(!box.querySelector('tr[data-row]:last-child .ascii')?.textContent.startsWith('bij'))
@@ -287,13 +311,50 @@ pub fn run(client: Client) -> Result<()> {
         const negative=box.querySelector('tr[data-row]:last-child');
         const reason=negative.querySelector('.label.err');
         if(reason?.textContent!=='NRC 31 · RequestOutOfRange' || reason.scrollWidth>reason.clientWidth)
-            throw Error('Missing or clipped NRC description');
+            throw Error('Missing or clipped NRC description: '+[reason?.textContent,reason?.scrollWidth,reason?.clientWidth]);
         await expand(negative);
         const payload=box.querySelector('.detail .payload').textContent;
         if(!payload.includes('22 · ReadDataByIdentifier') || !payload.includes('31 · RequestOutOfRange'))
             throw Error('Expanded negative response missing service or NRC');
         if(udsName({data:'7F 22 F1'})!=='NRC F1 · Unknown') throw Error('Unknown NRC lost its code');
         if(retained<500000){
+            await commit(w=>Object.assign(w.nodes.find(n=>n.id==='d'),{
+                message:'3E 80',interval:50,no_response_timeout_ms:650
+            }));
+            await timer(true);
+            await wait(()=>channel(selected()).request);
+            const sendButton=q('send').querySelector('[data-do=send]');
+            if(sendButton.disabled) throw Error('Tester Present blocked Send');
+            sendButton.click();
+            await wait(()=>channel(selected()).queued);
+            if(!sendButton.disabled) throw Error('Duplicate send allowed while queued');
+            await timer(false);
+            await wait(()=>!channel(selected()).busy && channel(selected()).last?.status==='positive');
+            await wait(()=>box.querySelector('tr[data-row]:last-child .data')?.textContent.startsWith('62 69 6A'));
+            await addInterface();
+            const serial=devices.filter(d=>d.id.startsWith('uart:') && d.id!=='uart:');
+            report({serialPorts:serial.length});
+            for(const d of serial){
+                el('newdev').value=d.id;
+                addOptions();
+                if(el('rate').value!=='115200'||el('fd')||pickedDevice().interfaces[0].type!=='UART')
+                    throw Error('UART device missing or offered as CAN');
+            }
+            if(serial.length){
+                const port=pickedDevice();
+                await apply();
+                if(selected().device!==port.id||selected().type!=='UART'||connection(selected()).connected)
+                    throw Error('Discovered UART configuration');
+                await addInterface();
+                if(!Array.from(el('newdev').options).some(o=>o.disabled && o.textContent===port.interfaces[0].name+' (already added)'))
+                    throw Error('Configured UART disappeared from the device list');
+            }
+            el('newdev').value='uart:';
+            addOptions();
+            el('uartpath').value='com9876';
+            await apply();
+            if(selected().device!=='uart:COM9876'||selected().type!=='UART'||connection(selected()).connected)
+                throw Error('Manual UART configuration');
             const device='virtual-board:1';
             await addInterface(device);
             el('custom').value='Test module';
@@ -320,13 +381,13 @@ pub fn run(client: Client) -> Result<()> {
             if(roots().length||ws.device_names?.[device]||!connection(node('a')).connected) throw Error('Removing module');
         }
         window.ipc.postMessage(JSON.stringify({method:'desktop_ready',id:98765}));
-    } catch(e) {report(String(e))}
+    } catch(e) {report({error:String(e),status:q('status').textContent,selection,total,scheduled})}
  })();
  </script></body>"##,
     );
     // WebView2 reports NavigateToString as a data URL on Windows.
     let initial = std::cell::Cell::new(true);
-    let view = WebViewBuilder::new()
+    let builder = WebViewBuilder::new()
         .with_html(document)
         .with_navigation_handler(move |url| {
             (url == "about:blank" || url.starts_with("data:text/html")) && initial.replace(false)
@@ -334,9 +395,21 @@ pub fn run(client: Client) -> Result<()> {
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |message| {
             let _ = tx.send(message.body().to_owned());
-        })
-        .build(&window)
-        .map_err(|e| e.to_string())?;
+        });
+    #[cfg(target_os = "linux")]
+    let view = {
+        // Embed the WebKitGTK widget directly for Wayland and X11.
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(
+            window
+                .default_vbox()
+                .ok_or("Missing GTK window container")?,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let view = builder.build(&window);
+    let view = view.map_err(|e| e.to_string())?;
     #[cfg(test)]
     let mut ready = false;
     #[cfg(test)]
@@ -371,12 +444,13 @@ pub fn run(client: Client) -> Result<()> {
         }
     });
     #[cfg(test)]
-    assert!(ready, "WebView2 did not complete the virtual exchange");
+    assert!(ready, "WebView did not complete the virtual exchange");
     Ok(())
 }
 
 #[test]
-#[ignore = "requires an interactive Windows desktop with WebView2"]
+#[cfg(not(target_os = "macos"))]
+#[ignore = "requires a desktop webview"]
 fn desktop_exchange() {
     let client = Client::spawn();
     client.call("demo", json!({})).unwrap();
@@ -384,7 +458,8 @@ fn desktop_exchange() {
 }
 
 #[test]
-#[ignore = "requires a Windows desktop with WebView2 and a large synthetic capture"]
+#[cfg(not(target_os = "macos"))]
+#[ignore = "requires a desktop webview and a large synthetic capture"]
 fn desktop_exchange_scale() {
     let client = Client::spawn();
     let mut ws = crate::config::Workspace::demo();

@@ -82,7 +82,7 @@ fn tools() -> Vec<Value> {
     );
     add(
         "send",
-        "Transmit on an active connected layer. Supply data and a can_id for CAN, data for UART, transport or manual UDS, or service and fields for typed UDS. Query request_result for completion.",
+        "Transmit on an active connected layer. Supply data and a can_id for CAN, data for UART, transport or manual UDS, or service and fields for typed UDS. One transport or UDS send can wait behind Tester Present. Query request_result for UDS completion.",
         json!({"layer":layer,"data":hex,"can_id":{"type":"string"},"service":sid,"fields":fields,"revision":number}),
         &["layer"],
     );

@@ -128,6 +128,33 @@ fn busy_then_pending_allows_rx_and_preserves_reply() {
     assert!(!bus.busy());
 }
 #[test]
+fn transport_send_keeps_its_turn_after_tester_present_stops() {
+    let (mut bus, driver, mut trace) = bench();
+    bus.channels[0].timer = Some(0);
+    bus.poll(&mut trace, &mut 0).unwrap();
+    bus.poll(&mut trace, &mut 0).unwrap();
+    let ch = &mut bus.channels[0];
+    assert!(ch.start(vec![0; 4096], None).is_err());
+    ch.start(vec![0x10, 0x01], None).unwrap();
+    ch.timer = None;
+    driver.borrow_mut().rx.push_back(CanFrame::new(
+        can_id("18DAF910").unwrap(),
+        false,
+        false,
+        false,
+        &[2, 0x7e, 0],
+    ));
+    bus.poll(&mut trace, &mut 0).unwrap();
+    assert_eq!(driver.borrow().writes, 1);
+    assert!(bus.busy());
+    assert!(bus.channels[0].start(vec![0x10, 0x02], None).is_err());
+    bus.poll(&mut trace, &mut 0).unwrap();
+    bus.poll(&mut trace, &mut 0).unwrap();
+    assert_eq!(driver.borrow().writes, 2);
+    assert_eq!(trace.inspect(trace.seq())["event"]["data"], "10 01");
+    assert!(!bus.busy());
+}
+#[test]
 fn transient_faults_do_not_close_or_replay() {
     let (mut bus, d, mut trace) = bench();
     d.borrow_mut().rx.push_back(Err(CanError::Overrun));
@@ -166,12 +193,17 @@ fn bus_off_reopens_and_restores_filters_without_replaying() {
     bus.channels[0].timer = Some(0);
     bus.poll(&mut trace, &mut 0).unwrap();
     assert_eq!(d.borrow().writes, 1);
+    request(&mut bus);
+    assert!(bus.channels[0].waiting(12));
     d.borrow_mut().state = Some(CanBusState::BusOff);
     d.borrow_mut().confirmation.push_back(Err(CanError::BusOff));
     bus.poll(&mut trace, &mut 0).unwrap();
     assert!(bus.recovering());
     assert!(bus.channels[0].timer.is_none());
     assert!(!bus.busy());
+    let queued = bus.channels[0].results.back().unwrap();
+    assert_eq!(queued["request"], 12);
+    assert_eq!(queued["status"], "transport_error");
     d.borrow_mut().fail_open = true;
     bus.retry_at = Some(0);
     bus.poll(&mut trace, &mut 0).unwrap();

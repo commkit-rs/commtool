@@ -20,6 +20,9 @@ commkit-diag-iso-14229-1 = { path = "../commkit-diag-iso-14229-1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["local-offset"] }
+tao = { version = "0.34", optional = true }
+wry = { version = "0.53", optional = true }
+rfd = { version = "0.15", optional = true }
 
 # peak-can-sys 0.2 uses C calling conventions that crash with 32-bit PCAN-Basic.
 [target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
@@ -27,11 +30,10 @@ commkit-hal-peak-can = { path = "../commkit-hal-peak-can" }
 
 [target.'cfg(windows)'.dependencies]
 commkit-hal-j2534 = { path = "../commkit-hal-j2534" }
-tao = { version = "0.34", optional = true }
-wry = { version = "0.53", optional = true }
-rfd = { version = "0.15", optional = true }
+
+[build-dependencies]
+resvg = { version = "0.45", default-features = false, optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 ico = { version = "0.4", optional = true }
-resvg = { version = "0.45", default-features = false, optional = true }
 winresource = { version = "0.1", default-features = false, optional = true }
