@@ -236,12 +236,13 @@ impl Workspace {
                                 | ("virtual-board", Can | Uart)
                                 | ("virtual-uart", Uart)
                                 | ("uart", Uart)
-                                | ("socketcan" | "peak-can" | "j2534", Can)
+                                | ("socketcan" | "peak-can" | "j2534" | "log", Can)
                         )
                     {
                         return Err("Incompatible interface provider".into());
                     }
                     let valid = match provider {
+                        "log" => l.passive && l.interface.is_empty(),
                         "virtual-board" => matches!(
                             (l.kind, l.interface.as_str()),
                             (Can, "can0" | "can1" | "can2") | (Uart, "uart")
@@ -279,7 +280,10 @@ impl Workspace {
                     if tx == rx {
                         return Err("TX and RX IDs must differ".into());
                     }
-                    if !l.passive && !routes.insert((&l.parent, rx.raw(), rx.is_extended(), l.fd)) {
+                    if !bus.passive
+                        && !l.passive
+                        && !routes.insert((&l.parent, rx.raw(), rx.is_extended(), l.fd))
+                    {
                         return Err(
                             "Only one active ISO-TP receiver per RX ID and frame format".into()
                         );

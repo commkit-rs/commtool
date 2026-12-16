@@ -146,8 +146,12 @@ impl Monitor {
         let keep = ms("keep_ms", 1000);
         let hide = args["hide"] != false;
         let limit = args["limit"].as_u64().unwrap_or(64).clamp(1, 256) as usize;
-        let start = (args["start"].as_u64().unwrap_or(0) as usize)
-            .min(self.rows.len().saturating_sub(limit));
+        // The popup anchors its last viewport. Paged clients must never repeat rows.
+        let start = (args["start"].as_u64().unwrap_or(0) as usize).min(if args["paged"] == true {
+            self.rows.len()
+        } else {
+            self.rows.len().saturating_sub(limit)
+        });
         let rows = self
             .rows
             .values()

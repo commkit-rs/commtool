@@ -16,6 +16,7 @@ struct Driver {
     writes: usize,
     opens: usize,
     fail_open: bool,
+    fail_commit: bool,
     commits: usize,
     filters: Vec<CanFilter>,
     aborts: usize,
@@ -81,6 +82,9 @@ impl CanFilterBackend for Link {
         Ok(())
     }
     fn commit(&mut self) -> std::result::Result<(), CanFilterError> {
+        if self.0.borrow().fail_commit {
+            return Err(CanFilterError::BackendFailure);
+        }
         self.0.borrow_mut().commits += 1;
         Ok(())
     }
@@ -140,6 +144,8 @@ fn transport_send_keeps_its_turn_after_tester_present_stops() {
     let ch = &mut bus.channels[0];
     assert!(ch.start(vec![0; 4096], None).is_err());
     ch.start(vec![0x10, 0x01], None).unwrap();
+    let (receipt, confirmed) = std::sync::mpsc::channel();
+    ch.tx_receipt = Some(receipt);
     ch.timer = None;
     driver.borrow_mut().rx.push_back(CanFrame::new(
         can_id("18DAF910").unwrap(),
@@ -151,10 +157,13 @@ fn transport_send_keeps_its_turn_after_tester_present_stops() {
     bus.poll(&mut trace, &mut 0).unwrap();
     assert_eq!(driver.borrow().writes, 1);
     assert!(bus.busy());
+    assert!(confirmed.try_recv().is_err());
     assert!(bus.channels[0].start(vec![0x10, 0x02], None).is_err());
     bus.poll(&mut trace, &mut 0).unwrap();
     bus.poll(&mut trace, &mut 0).unwrap();
     assert_eq!(driver.borrow().writes, 2);
+    let seq = confirmed.try_recv().unwrap().unwrap();
+    assert_eq!(trace.inspect(seq)["event"]["data"], "10 01");
     assert_eq!(trace.inspect(trace.seq())["event"]["data"], "10 01");
     assert!(!bus.busy());
 }
@@ -198,14 +207,14 @@ fn monitor_opens_both_formats_through_recovery_and_only_counts_confirmed_tx() {
     ws.nodes[0].filters = Some(vec![]);
     bus.filters = Some(Bank::new(&ws.nodes[0], &ws).unwrap());
     let all = [CanFilter::all_standard(), CanFilter::all_extended()];
-    bus.set_monitor(true).unwrap();
+    bus.set_monitor(true, None).unwrap();
     assert_eq!(driver.borrow().filters, all);
     driver
         .borrow_mut()
         .confirmation
         .push_back(Err(CanError::TransmitFailed));
     let packet = bus.raw_packet("123", vec![1]).unwrap();
-    bus.queue(packet).unwrap();
+    bus.queue(packet, None).unwrap();
     for _ in 0..3 {
         bus.poll(&mut trace, &mut 0).unwrap();
     }
@@ -220,7 +229,7 @@ fn monitor_opens_both_formats_through_recovery_and_only_counts_confirmed_tx() {
     bus.retry_at = Some(0);
     bus.poll(&mut trace, &mut 0).unwrap();
     assert_eq!(driver.borrow().filters, all);
-    bus.set_monitor(false).unwrap();
+    bus.set_monitor(false, None).unwrap();
     assert_eq!(driver.borrow().filters.len(), 3);
     assert!(driver.borrow().filters.iter().all(|f| f.mask != 0));
 }
@@ -261,4 +270,31 @@ fn bus_off_reopens_and_restores_filters_without_replaying() {
     request(&mut bus);
     bus.poll(&mut trace, &mut 0).unwrap();
     assert_eq!(d.borrow().writes, 2);
+}
+
+#[test]
+fn live_filter_commit_preserves_request_and_rolls_back_on_failure() {
+    let (mut bus, driver, mut trace) = bench();
+    let ws = Workspace::demo();
+    let mut root = bus.cfg.clone();
+    root.filters = Some(vec![]);
+    request(&mut bus);
+    driver.borrow_mut().fail_commit = true;
+    assert!(bus.configure_filters(&root, &ws).is_err());
+    assert!(bus.cfg.filters.is_none());
+    assert!(bus.busy());
+    driver.borrow_mut().fail_commit = false;
+    bus.configure_filters(&root, &ws).unwrap();
+    assert_eq!(driver.borrow().filters.len(), 3);
+    assert!(bus.busy());
+    assert_eq!(driver.borrow().opens, 0);
+    bus.set_monitor(true, Some(1)).unwrap();
+    driver.borrow_mut().fail_commit = true;
+    bus.release_monitor(1, &mut trace);
+    assert!(bus.recovering());
+    assert!(!bus.monitoring());
+    driver.borrow_mut().fail_commit = false;
+    bus.retry_at = Some(0);
+    bus.poll(&mut trace, &mut 0).unwrap();
+    assert_eq!(driver.borrow().filters.len(), 3);
 }

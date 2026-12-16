@@ -36,6 +36,36 @@ pub fn catalog(kind: Kind) -> Value {
         _ => unreachable!("expected diagnostic layer"),
     }
 }
+fn descriptor<'a>(catalog: &'a Value, sid: &str) -> Result<&'a [Value]> {
+    let sid = sid.to_ascii_uppercase();
+    catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s[0] == sid)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| "Unknown service".into())
+}
+pub fn describe_services(args: &Value) -> Result<Value> {
+    let catalog = catalog(protocol(args)?);
+    let Some(sid) = args["service"].as_str() else {
+        return Ok(catalog);
+    };
+    let service = descriptor(&catalog, sid)?;
+    let fields = service[2..]
+        .iter()
+        .map(|v| {
+            let mut parts = v.as_str().unwrap().split(':');
+            let label = parts.next().unwrap();
+            let default = parts.next().unwrap_or_default();
+            let rule = parts.next().unwrap_or_default();
+            json!({"name":label,"default":default,"optional":rule.starts_with('?'),
+            "width_bytes":rule.trim_start_matches('?').parse::<usize>().ok(),"did_list":rule=="d"})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"service":service[0],"name":service[1],"fields":fields}))
+}
 fn dispatch(kind: Kind, data: &[u8], reply: Option<&[u8]>) -> Result<bool> {
     match kind {
         Kind::Uds => uds::dispatch(data, reply),
@@ -46,13 +76,7 @@ fn dispatch(kind: Kind, data: &[u8], reply: Option<&[u8]>) -> Result<bool> {
 
 pub fn encode(kind: Kind, sid: &str, fields: &Value) -> Result<Vec<u8>> {
     let catalog = catalog(kind);
-    let service = catalog
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v[0] == sid.to_ascii_uppercase())
-        .ok_or("Unknown service")?;
-    let defs = &service.as_array().unwrap()[2..];
+    let defs = &descriptor(&catalog, sid)?[2..];
     let values = fields
         .as_array()
         .ok_or("Expected an array of hex fields in catalog order")?;
@@ -185,6 +209,13 @@ impl Exchange {
         Some("positive")
     }
     pub fn result(&self, status: &str, reply: &[u8]) -> Value {
-        json!({"request":self.id,"status":status,"data":hex(reply),"periodic":self.periodic})
+        let mut result = json!({"request":self.id,"status":status,"data":hex(reply),"periodic":self.periodic,
+            "sid":format!("{:02X}", self.data[0])});
+        if status == "negative"
+            && let Some(code) = reply.last()
+        {
+            result["nrc"] = json!(format!("{code:02X}"));
+        }
+        result
     }
 }

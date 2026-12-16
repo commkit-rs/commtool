@@ -5,6 +5,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
     sync::Arc,
@@ -58,13 +59,24 @@ impl Capture {
     fn get(&self, i: usize) -> Option<&Event> {
         self.blocks.get(i / BLOCK)?.get(i % BLOCK)
     }
-    #[cfg(feature = "desktop")]
     pub fn iter(&self) -> impl Iterator<Item = &Event> {
         self.blocks.iter().flat_map(|b| b.iter())
     }
 }
 
+// Historical inserts keep their append-only sequence numbers for cursors and frame
+// references. Only the currently displayed view needs an extra time-sorted index.
+#[derive(Default)]
+struct Timeline {
+    layers: Vec<String>,
+    through: u64,
+    first: u64,
+    rows: Vec<u64>,
+}
+
 pub struct Trace {
+    timeline: Option<RefCell<Timeline>>,
+    playback: Option<(u64, u64)>,
     origin: Instant,
     epoch: u64,
     seq: u64,
@@ -81,6 +93,8 @@ impl Trace {
                 * 1000000
                 + u64::from(now.microsecond());
         Self {
+            timeline: None,
+            playback: None,
             origin: Instant::now(),
             epoch,
             seq: 0,
@@ -90,16 +104,19 @@ impl Trace {
         }
     }
     pub fn now(&self) -> u64 {
-        self.origin.elapsed().as_micros() as u64
+        self.playback
+            .map_or_else(|| self.origin.elapsed().as_micros() as u64, |v| v.0)
     }
     pub fn timestamp_us(&self) -> u64 {
-        self.epoch + self.now()
+        self.playback
+            .map_or_else(|| self.epoch + self.now(), |v| v.1)
     }
     pub fn seq(&self) -> u64 {
         self.seq
     }
     pub fn clear(&mut self) {
         self.capture = Capture::default();
+        self.timeline = None;
         self.index.clear();
         self.cost = 0
     }
@@ -116,7 +133,39 @@ impl Trace {
     fn find(&self, seq: u64) -> Option<&Event> {
         self.capture.get(seq.checked_sub(self.first())? as usize)
     }
+    pub fn playback_at(&mut self, ticks: u64, time: u64) {
+        self.playback = Some((ticks, time));
+    }
+    pub fn check_append(&self, extra: &Trace) -> crate::Result<()> {
+        if extra.capture.lost != 0
+            || self.capture.len() + extra.capture.len() > MAX_ROWS
+            || self.cost + extra.cost > BUDGET
+        {
+            return Err(
+                "Not enough capture space. Save the current log or import a smaller file.".into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn append(&mut self, extra: Trace) {
+        for block in extra.capture.blocks {
+            for mut row in Arc::unwrap_or_clone(block) {
+                row.seq = self.seq + 1;
+                self.push(row);
+            }
+        }
+    }
     pub fn push(&mut self, item: Event) -> u64 {
+        if self.timeline.is_none()
+            && self
+                .capture
+                .blocks
+                .back()
+                .and_then(|b| b.last())
+                .is_some_and(|last| last.time > item.time)
+        {
+            self.timeline = Some(RefCell::default());
+        }
         self.seq = item.seq;
         self.cost += item.cost();
         if let Some(list) = self.index.get_mut(&item.id) {
@@ -224,7 +273,41 @@ impl Trace {
             Some(s)
         })
     }
+    fn ordered(&self, ids: &[String]) -> Option<std::cell::Ref<'_, [u64]>> {
+        let cache = self.timeline.as_ref()?;
+        let mut view = cache.borrow_mut();
+        if view.layers != ids || view.first != self.first() {
+            *view = Timeline {
+                layers: ids.to_vec(),
+                first: self.first(),
+                ..Default::default()
+            };
+        }
+        if view.through != self.seq {
+            let from = self.first().max(view.through + 1);
+            let start = view.rows.len();
+            if ids.is_empty() {
+                view.rows.extend(from..=self.seq)
+            } else {
+                view.rows
+                    .extend(Self::merged(&self.layers(ids.to_vec()), from))
+            }
+            let key = |seq: &u64| (self.find(*seq).unwrap().time, *seq);
+            if !view.rows[start.saturating_sub(1)..].is_sorted_by_key(key) {
+                view.rows.sort_by_cached_key(key);
+            }
+            view.through = self.seq;
+        }
+        drop(view);
+        Some(std::cell::Ref::map(cache.borrow(), |v| v.rows.as_slice()))
+    }
     pub fn summary(&self, ids: Vec<String>, anchor: u64) -> Value {
+        if let Some(rows) = self.ordered(&ids) {
+            let before = self.find(anchor).map_or(0, |e| {
+                rows.partition_point(|seq| (self.find(*seq).unwrap().time, *seq) < (e.time, anchor))
+            });
+            return json!({"total":rows.len(),"last":self.seq,"before":before});
+        }
         if ids.is_empty() {
             return json!({"total":self.capture.len(),"last":self.seq,"before":anchor.saturating_sub(self.first()).min(self.capture.len() as u64)});
         }
@@ -242,7 +325,7 @@ impl Trace {
     // Each layer's sequence numbers are already sorted in capture order.
     pub fn page(&self, ids: Vec<String>, start: Option<usize>, limit: usize) -> Value {
         let all = ids.is_empty();
-        let lists = self.layers(ids);
+        let lists = self.layers(ids.clone());
         let total: usize = if all {
             self.capture.len()
         } else {
@@ -251,7 +334,13 @@ impl Trace {
         let limit = limit.clamp(1, 256).min(total);
         let start = start.unwrap_or(total).min(total - limit);
         let mut events = Vec::with_capacity(limit);
-        if all {
+        if let Some(rows) = self.ordered(&ids) {
+            events.extend(
+                rows[start..start + limit]
+                    .iter()
+                    .map(|seq| self.find(*seq).unwrap()),
+            );
+        } else if all {
             events.extend((start..start + limit).map(|i| self.capture.get(i).unwrap()));
         } else if lists.len() == 1 {
             events.extend(
@@ -279,7 +368,13 @@ impl Trace {
         }
         json!({"events":events,"start":start,"total":total,"latest":self.seq,"lost":self.capture.lost})
     }
-    pub fn read(&self, after: u64, limit: usize, ids: Vec<String>) -> Value {
+    pub fn read(
+        &self,
+        after: u64,
+        limit: usize,
+        ids: Vec<String>,
+        matches: impl Fn(&Event) -> bool,
+    ) -> Value {
         let first = self.first();
         let mut entries = vec![];
         let mut cursor = self.seq;
@@ -288,11 +383,14 @@ impl Trace {
         let all = ids.is_empty();
         let lists = self.layers(ids);
         let unfiltered = all.then_some(from..=self.seq).into_iter().flatten();
-        for seq in unfiltered.chain(Self::merged(&lists, from)) {
+        for (index, seq) in unfiltered.chain(Self::merged(&lists, from)).enumerate() {
             let row = self.find(seq).unwrap();
-            entries.push(row);
-            size += row.data.len() + 8 * row.frames.len();
-            if entries.len() >= limit.clamp(1, 1024) || size >= 256 * 1024 {
+            if matches(row) {
+                entries.push(row);
+                size += row.data.len() + 8 * row.frames.len();
+            }
+            // Bound each worker turn even for a sparse query on a large capture.
+            if entries.len() >= limit.clamp(1, 1024) || size >= 256 * 1024 || index >= 4095 {
                 cursor = row.seq;
                 break;
             }
@@ -334,7 +432,7 @@ mod tests {
             t.page(sources.clone(), Some(59), 2)["events"],
             view["events"]
         );
-        let page = t.read(0, 2, sources);
+        let page = t.read(0, 2, sources, |_| true);
         assert_eq!(page["lost"], 512);
         assert_eq!(page["cursor"], 514);
         assert_eq!(page["events"][0]["seq"], 513);

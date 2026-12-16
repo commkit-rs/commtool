@@ -10,3 +10,4 @@ All commkit-rs desktop-capable hardware is supported, and all commkit-rs transpo
 - Demo: `cargo run -- --demo`
 - MCP: `commtool.exe --mcp`
 - MCP + GUI: `commtool.exe --mcp --gui`
+- [Local IPC and MCP](AUTOMATION.md) · `commtool --gui --ipc bench`

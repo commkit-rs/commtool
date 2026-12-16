@@ -171,7 +171,7 @@ async function commit(change, target = selection) {
   state(value, true);
 }
 let fileBusy = false;
-async function changeFile(action) {
+async function changeFile(action, extension) {
   if (fileBusy) return;
   const replace = ['load', 'load_log', 'demo'].includes(action);
   if (
@@ -185,13 +185,22 @@ async function changeFile(action) {
   fileBusy = true;
   try {
     await timingQueue;
-    status(action === 'export_can' ? 'Exporting CAN…' : replace ? 'Opening…' : 'Saving…');
-    const v = await rpc(action, { revision });
+    status(action === 'export_capture' ? 'Exporting CAN…' : action === 'import_capture' ? 'Importing…' : replace ? 'Opening…' : 'Saving…');
+    const v = await rpc(action, { revision, extension });
     if (!v) {
       status('Cancelled');
       return;
     }
-    if (action === 'save_log' || action === 'export_can') {
+    if (action === 'import_capture') {
+      selection = v.imported;
+      dirty = true;
+      expanded = null;
+      state(v, true);
+      const skipped = v.skipped ? ' · ' + v.skipped.toLocaleString() + ' unsupported records skipped' : '';
+      status(v.file + ' · ' + v.rows.toLocaleString() + ' frames imported' + skipped, !!v.skipped);
+      return;
+    }
+    if (action === 'save_log' || action === 'export_capture') {
       const skipped = v.skipped ? ' · ' + v.skipped.toLocaleString() + ' FD/RTR skipped' : '';
       status(v.file + ' · ' + v.rows.toLocaleString() + ' rows saved' + skipped, !!skipped);
       return;
@@ -358,6 +367,7 @@ async function sync() {
     setTimeout(sync, 65);
   }
 }
+const imported = (n) => !!root(n)?.device?.startsWith('log:');
 const deviceRoots = (id) => ws.nodes.filter((n) => !n.parent && n.device === id);
 const deviceName = (id) => ws.device_names?.[id] || id;
 const interfaceName = (n) => n.interface || (n.device.startsWith('j2534:') ? '6/14' : '');
@@ -490,7 +500,9 @@ function heading() {
       act('editlog', 'Sources…');
     return;
   }
-  const info = !p
+  const info = !p && imported(n)
+    ? 'Imported CAN capture'
+    : !p
     ? interfaceAddress(n) +
       ' · ' +
       (n.type === 'UART' ? n.rate + ' 8N1' : (n.fd ? 'FD · ' : '') + n.rate / 1000 + ' kbit/s')
@@ -505,7 +517,9 @@ function heading() {
           n.type
         : p.name + ' / COBS';
   const inherited = passive(p);
-  const mode = n.device?.startsWith('j2534:')
+  const mode = imported(n)
+    ? '<span class="small">Passive</span>'
+    : n.device?.startsWith('j2534:')
     ? '<span class="small" title="Hardware listen-only unavailable on J2534">Active</span>'
     : '<select class="modepicker" id="mode" aria-label="Layer mode">' +
       opt('active', 'Active', n.passive ? '' : 'active') +
@@ -523,11 +537,11 @@ function heading() {
       ? '<span class="passive" title="Passive via ' + esc(inherited.name) + '">' + icon('passive') + '</span>'
       : '') +
     mode +
-    (n.type === 'CAN' ? act('monitor', 'Monitor', '', 'title="Open CAN Monitor with all CAN IDs"') : '') +
+    (n.type === 'CAN' && !imported(n) ? act('monitor', 'Monitor', '', 'title="Open CAN Monitor with all CAN IDs"') : '') +
     columns +
-    (root(n).type === 'CAN' ? act('filters', 'Filters…') : '') +
+    (root(n).type === 'CAN' && !imported(n) ? act('filters', 'Filters…') : '') +
     act('config', 'Configure…') +
-    (!p || !link?.connected
+    (!imported(n) && (!p || !link?.connected)
       ? act('connect', link?.connected ? 'Disconnect' : 'Connect', link?.connected ? '' : 'accent')
       : '') +
     act(
@@ -1115,6 +1129,7 @@ function updateTimer() {
   el('connection').classList.toggle('err', !!link?.error);
   el('connection').textContent = n.sources
     ? ''
+    : imported(n) ? 'Imported · Passive'
     : (virtual ? 'Virtual · ' : '') +
       (link?.recovering
         ? 'Recovering · ' + link.error
@@ -1533,13 +1548,14 @@ function addChild() {
       : '') +
       nameField(type) +
       (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, selected()) : '') +
-      check('monitor', 'Passive'),
+      (imported(selected()) ? '<span class="small">Passive · Decode existing traffic</span>' : check('monitor', 'Passive')),
     'Add',
   );
 }
 function config() {
   const n = selected();
   let s = nameField(n.name);
+  if (!n.parent && imported(n)) return dialog('config', 'Rename capture', s, 'Apply');
   if (!n.parent) {
     s +=
       (n.interface || ws.device_names?.[n.device]
@@ -1717,7 +1733,18 @@ function remove() {
     'Remove',
   );
 }
+function showIpc(session) {
+  q('ipc').textContent = session ? 'IPC · ' + session.name : 'IPC…';
+  q('ipc').title = session?.endpoint || 'Local IPC session';
+}
 async function apply() {
+  if (modal === 'ipc_start' || modal === 'ipc_stop') {
+    const session = await rpc(modal, { name: el('ipcname').value.trim() });
+    showIpc(session);
+    close();
+    status(session ? 'IPC listening on ' + session.endpoint : 'IPC stopped');
+    return;
+  }
   const n = selected(),
     path = el('uartpath')?.value.trim(),
     serial = /^com\d+$/i.test(path) ? path.toUpperCase() : path,
@@ -1753,7 +1780,7 @@ async function apply() {
   if (modal === 'child') {
     const id = uid(),
       type = el('protocol')?.value || childKind(n.type);
-    const layer = { id, type, name, parent: n.id, passive: el('monitor').checked };
+    const layer = { id, type, name, parent: n.id, passive: imported(n) || el('monitor').checked };
     if (el('tx'))
       Object.assign(layer, {
         tx: address(el('tx').value),
@@ -1841,6 +1868,20 @@ async function action(a, b, e) {
   await timingQueue.catch(() => {});
   const n = selected();
   switch (a) {
+    case 'ipc': {
+      const session = await rpc('ipc_status');
+      dialog(
+        session ? 'ipc_stop' : 'ipc_start',
+        'Local IPC',
+        field('Session name', 'ipcname', session?.name || 'bench', '', session ? 'readonly' : 'maxlength="40"') +
+          (session
+            ? field('Endpoint', 'ipcpath', session.endpoint, '', 'readonly') +
+              field('MCP command', 'ipccmd', 'commtool --mcp --attach ' + session.name, '', 'readonly')
+            : '<p>Local clients can configure this workspace, open interfaces and send traffic.</p>'),
+        session ? 'Stop IPC' : 'Start IPC',
+      );
+      break;
+    }
     case 'view':
       select(b.dataset.id);
       break;
@@ -1908,11 +1949,12 @@ async function action(a, b, e) {
       break;
     case 'save_log':
     case 'load_log':
-    case 'export_can':
+    case 'import_capture':
+    case 'export_capture':
     case 'save':
     case 'load':
     case 'demo':
-      await changeFile(a);
+      await changeFile(a, b?.dataset.extension);
       break;
     case 'close':
       close();
@@ -2107,7 +2149,15 @@ r.addEventListener('drop', (e) => {
   drag = '';
 });
 el('logo').innerHTML = icons.icon;
+q('import').title = providers.map((p) => p.name).join(', ');
+q('exports').insertAdjacentHTML('afterend', providers.map((p) =>
+  act('export_capture', esc(p.name) + ' (.' + p.extensions[0] + ')…', 'plain',
+    'data-extension="' + p.extensions[0] + '" title="' + (p.extensions[0] === 'pcap'
+      ? 'One SocketCAN bus. Direction is unavailable in PCAP.'
+      : p.extensions[0] === 'csv' ? 'Classic CAN data frames only' : 'All CAN buses') + '"')
+).join(''));
 attempt(async () => {
+  showIpc(await rpc('ipc_status'));
   [catalogs.UDS, catalogs.KWP2000] = await Promise.all([
     rpc('services'),
     rpc('services', { protocol: 'KWP2000' }),

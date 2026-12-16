@@ -17,11 +17,15 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod formats;
+mod ipc;
+#[cfg(feature = "desktop")]
 mod logfile;
 mod mcp;
 mod monitor;
 #[cfg(test)]
 mod tests;
+mod tools;
 use serde_json::{Value, json};
 use std::{env, path::Path};
 
@@ -35,19 +39,19 @@ fn read_workspace(path: &Path) -> Result<Value> {
     Ok(json!(ws))
 }
 fn run() -> Result<()> {
-    let client = engine::Client::spawn();
     let mut args = env::args().skip(1);
     let (mut gui, mut mcp, mut demo, mut config) = (false, false, false, None);
+    let (mut listen, mut attach) = (None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "commtool [--config <file.ctcfg> | --demo] [--mcp] [--gui]\ncommtool --list | --services [UDS|KWP2000]"
+                    "commtool [--config <file.ctcfg> | --demo] [--mcp | --ipc <name>] [--gui]\ncommtool [--mcp] --attach <name>\ncommtool --list | --services [UDS|KWP2000] | --tools"
                 );
                 return Ok(());
             }
             "--list" => {
-                println!("{}", client.call("interfaces", json!({}))?);
+                println!("{}", engine::Client::spawn().call("interfaces", json!({}))?);
                 return Ok(());
             }
             "--services" => {
@@ -57,10 +61,16 @@ fn run() -> Result<()> {
                     .to_ascii_uppercase();
                 println!(
                     "{}",
-                    client.call("services", json!({"protocol": protocol}))?
+                    engine::Client::spawn().call("services", json!({"protocol": protocol}))?
                 );
                 return Ok(());
             }
+            "--tools" => {
+                println!("{}", json!({"tools":&*tools::TOOLS}));
+                return Ok(());
+            }
+            "--ipc" => listen = Some(args.next().ok_or("Expected a session name")?),
+            "--attach" => attach = Some(args.next().ok_or("Expected a session name")?),
             "--mcp" => mcp = true,
             "--gui" => gui = true,
             "--demo" => demo = true,
@@ -69,6 +79,16 @@ fn run() -> Result<()> {
             _ => return Err(format!("Unknown argument: {a}")),
         }
     }
+    if let Some(name) = attach {
+        if gui || config.is_some() || demo || listen.is_some() {
+            return Err("Use --attach with an existing session, optionally with --mcp".into());
+        }
+        return ipc::attach(&name);
+    }
+    if listen.is_some() && mcp {
+        return Err("Start --ipc <name> and use --mcp --attach <name> in the MCP client".into());
+    }
+    let client = engine::Client::spawn();
     if let Some(file) = config {
         if demo {
             return Err("Choose --demo or --config".into());
@@ -80,24 +100,31 @@ fn run() -> Result<()> {
     } else if demo {
         client.call("demo", json!({}))?;
     }
-    if mcp && !gui {
-        return mcp::serve(client);
+    if let Some(name) = listen.as_deref()
+        && !gui
+    {
+        return ipc::serve(client, name);
     }
     if mcp {
+        let automate =
+            move |client: engine::Client| mcp::serve(&client).and(client.close_agent_monitors());
+        if !gui {
+            return automate(client);
+        }
         let shared = client.clone();
         std::thread::spawn(move || {
-            if let Err(e) = mcp::serve(shared) {
+            if let Err(e) = automate(shared) {
                 eprintln!("{e}")
             }
         });
     }
     #[cfg(feature = "desktop")]
     {
-        desktop::run(client)
+        desktop::run(client, listen)
     }
     #[cfg(not(feature = "desktop"))]
     {
-        Err("Built without the desktop feature. Use --mcp for headless operation.".into())
+        Err("Built without the desktop feature. Use --mcp or --ipc for headless operation.".into())
     }
 }
 fn main() -> std::process::ExitCode {

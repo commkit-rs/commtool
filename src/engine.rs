@@ -13,6 +13,10 @@ use std::{
     time::Duration,
 };
 
+mod history;
+mod layers;
+pub type TxReceipt = mpsc::Sender<Result<u64>>;
+
 pub struct Engine {
     pub ws: Workspace,
     buses: Vec<Bus>,
@@ -54,6 +58,7 @@ impl Engine {
                     ));
                 }
             }
+            let history = self.backfill(&mut next)?;
             for n in &mut next {
                 if let Some(old) = self.buses.iter_mut().find(|b| b.cfg.id == n.cfg.id) {
                     if old.unchanged(n) {
@@ -63,6 +68,7 @@ impl Engine {
                     }
                 }
             }
+            self.trace.append(history);
         } else {
             self.trace.clear()
         }
@@ -145,7 +151,7 @@ impl Engine {
         }
         state
     }
-    fn send(&mut self, args: &Value) -> Result<Value> {
+    fn send(&mut self, args: &Value, receipt: Option<TxReceipt>) -> Result<Value> {
         let id = string(args, "layer")?;
         self.ws.active(id)?;
         let index = self.index(id)?;
@@ -156,7 +162,16 @@ impl Engine {
             return Err("CAN recovering. Wait for the interface to resume.".into());
         }
         let kind = self.ws.get(id)?.kind;
+        if kind == Kind::Can && args.get("can_id").is_none() {
+            return Err("Supply can_id when sending a CAN frame".into());
+        }
         let typed = args.get("service").is_some();
+        if typed == args.get("data").is_some() || typed != args.get("fields").is_some() {
+            return Err("Supply either data or both service and fields".into());
+        }
+        if kind != Kind::Can && args["can_id"].as_str().is_some_and(|v| !v.is_empty()) {
+            return Err("can_id is for CAN interfaces only".into());
+        }
         if typed && !kind.diagnostic() {
             return Err("Service fields require a diagnostic layer".into());
         }
@@ -170,7 +185,7 @@ impl Engine {
         if matches!(kind, Kind::Can | Kind::Uart) {
             let b = &mut self.buses[index];
             let p = b.raw_packet(args["can_id"].as_str().unwrap_or(""), data)?;
-            b.queue(p)?
+            b.queue(p, receipt)?
         } else {
             let exchange = if kind.diagnostic() {
                 self.next_request += 1;
@@ -185,11 +200,15 @@ impl Engine {
             } else {
                 None
             };
-            self.channel(id)?.start(data, exchange)?
+            let channel = self.channel(id)?;
+            channel.start(data, exchange)?;
+            if !kind.diagnostic() {
+                channel.tx_receipt = receipt;
+            }
         }
         Ok(json!({"accepted":true,"data":wire,"request":request,"after":self.trace.seq()}))
     }
-    pub fn call(&mut self, method: &str, a: Value) -> Result<Value> {
+    fn check_revision(&self, method: &str, a: &Value) -> Result<()> {
         let revision = a["revision"].as_u64();
         if a.get("revision").is_some() && revision.is_none() && method != "sync" {
             return Err("Invalid workspace revision".into());
@@ -200,9 +219,28 @@ impl Engine {
         {
             return Err("Workspace changed. Refresh the configuration.".into());
         }
+        Ok(())
+    }
+    pub fn call(&mut self, method: &str, a: Value) -> Result<Value> {
+        self.check_revision(method, &a)?;
+        let revision = a["revision"].as_u64();
         let id = a["layer"].as_str().unwrap_or_default();
         match method {
             "workspace_state" => Ok(self.state(None)),
+            "layer_status" => self.layer_status(id),
+            "interface_configure" | "transport_configure" | "diagnostic_configure" => {
+                self.configure_layer(method, &a)
+            }
+            "layer_remove" => self.remove_layer(id, a["cascade"] == true),
+            "workspace_validate" => {
+                let mut preview = Engine::new();
+                let ws =
+                    serde_json::from_value(a["workspace"].clone()).map_err(|e| e.to_string())?;
+                preview.configure(ws, false)?;
+                Ok(
+                    json!({"valid":true,"interfaces":preview.buses.len(),"layers":preview.ws.nodes.len()}),
+                )
+            }
             "workspace_apply" | "workspace_load" => {
                 let ws =
                     serde_json::from_value(a["workspace"].clone()).map_err(|e| e.to_string())?;
@@ -232,28 +270,63 @@ impl Engine {
                 }
                 Ok(self.state(None))
             }
-            "filters" => {
+            "filters" | "filters_configure" => {
+                if method == "filters_configure" {
+                    let filters =
+                        serde_json::from_value(a.get("filters").ok_or("Missing filters")?.clone())
+                            .map_err(|e| e.to_string())?;
+                    self.configure_filters(id, filters)?;
+                }
                 let bus = &self.buses[self.index(id)?];
-                Ok(bus.filters.as_ref().ok_or("Expected CAN")?.view(
+                let mut view = bus.filters.as_ref().ok_or("Expected CAN")?.view(
                     &self.ws,
-                    bus.online(),
-                    bus.monitor.is_some(),
-                ))
+                    bus.online() && !bus.recovering(),
+                    bus.monitoring(),
+                );
+                view["revision"] = json!(self.revision);
+                view["root"] = json!(bus.cfg.id);
+                view["filters"] = json!(bus.cfg.filters);
+                Ok(view)
             }
-            "monitor_open" | "monitor_close" | "monitor_update" => {
+            "can_monitor" | "monitor_open" | "monitor_close" | "monitor_update" => {
                 let Some(bus) = self
                     .buses
                     .iter_mut()
                     .find(|b| b.cfg.id == id && b.cfg.kind == Kind::Can)
                 else {
-                    return if method == "monitor_open" {
+                    return if method == "monitor_open" || method == "can_monitor" {
                         Err("Select a CAN interface".into())
                     } else {
                         Ok(Value::Null)
                     };
                 };
+                if method == "can_monitor" {
+                    let owner = a["owner"].as_u64().unwrap_or_default();
+                    let mut args = a.clone();
+                    args["paged"] = json!(true);
+                    match a["action"].as_str().unwrap_or("read") {
+                        "open" => {
+                            bus.set_monitor(true, Some(owner))?;
+                            args["action"] = json!("");
+                        }
+                        "close" => {
+                            bus.set_monitor(false, Some(owner))?;
+                            return Ok(json!({"closed":true}));
+                        }
+                        "read" => args["action"] = json!(""),
+                        _ => (),
+                    }
+                    let monitor = bus
+                        .agent_monitors
+                        .get_mut(&owner)
+                        .ok_or("Open the CAN monitor first")?;
+                    let mut page = monitor.update(&args, self.trace.timestamp_us())?;
+                    page["connected"] = json!(bus.online());
+                    page["recovering"] = json!(bus.recovering());
+                    return Ok(page);
+                }
                 if method != "monitor_update" {
-                    bus.set_monitor(method == "monitor_open")?;
+                    bus.set_monitor(method == "monitor_open", None)?;
                     return Ok(json!(bus.cfg.name));
                 }
                 let Some(monitor) = &mut bus.monitor else {
@@ -265,8 +338,14 @@ impl Engine {
                 page["recovering"] = json!(bus.recovering());
                 Ok(page)
             }
-            "send" => self.send(&a),
+            "send" => self.send(&a, None),
             "virtual_receive" => {
+                let layer = self.ws.get(id)?;
+                if !layer.parent.is_empty()
+                    || (layer.kind == Kind::Can) != a.get("can_id").is_some()
+                {
+                    return Err("Select a virtual interface and provide can_id only for CAN".into());
+                }
                 let index = self.index(id)?;
                 let bus = &mut self.buses[index];
                 if !bus.online() || !bus.cfg.device.starts_with("virtual-") {
@@ -276,8 +355,9 @@ impl Engine {
                     a["can_id"].as_str().unwrap_or(""),
                     bytes(string(&a, "data")?)?,
                 )?;
+                let after = self.trace.seq();
                 bus.receive(&p, &mut self.trace);
-                Ok(json!({"received":true}))
+                Ok(json!({"received":true,"after":after,"latest":self.trace.seq()}))
             }
             "tester_present" => {
                 let enabled = a["enabled"].as_bool().ok_or("Expected enabled flag")?;
@@ -325,14 +405,38 @@ impl Engine {
                     a["limit"].as_u64().unwrap_or(128) as usize,
                 ))
             }
-            "trace_read" => {
-                let ids: Vec<String> =
+            "trace_read" | "receive" => {
+                let receive = method == "receive";
+                let ids: Vec<String> = if receive {
+                    let layer = self.ws.get(id)?;
+                    if layer.kind != Kind::Can && a.get("can_id").is_some() {
+                        return Err("CAN ID matching requires a CAN layer".into());
+                    }
+                    vec![id.into()]
+                } else {
                     serde_json::from_value(a.get("layers").cloned().unwrap_or(json!([])))
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                };
+                let dir = a["dir"].as_str().or(receive.then_some("RX"));
+                let can = a["can_id"]
+                    .as_str()
+                    .map(crate::config::can_id)
+                    .transpose()?
+                    .map(crate::config::id_text);
+                let prefix = hex(&bytes(a["prefix"].as_str().unwrap_or(""))?);
+                let request = a["request"].as_u64();
                 Ok(self.trace.read(
-                    a["after"].as_u64().unwrap_or(0),
-                    a["limit"].as_u64().unwrap_or(256) as usize,
+                    a["after"]
+                        .as_u64()
+                        .unwrap_or(if receive { self.trace.seq() } else { 0 }),
+                    a["limit"].as_u64().unwrap_or(if receive { 1 } else { 256 }) as usize,
                     ids,
+                    |row| {
+                        dir.is_none_or(|d| row.dir == d)
+                            && can.as_ref().is_none_or(|c| &row.can == c)
+                            && request.is_none_or(|r| row.request == Some(r))
+                            && row.data.starts_with(&prefix)
+                    },
                 ))
             }
             "trace_inspect" => Ok(self.trace.inspect(a["seq"].as_u64().ok_or("Missing seq")?)),
@@ -342,8 +446,39 @@ impl Engine {
 }
 type Command = Box<dyn FnOnce(&mut Engine) + Send>;
 #[derive(Clone)]
-pub struct Client(SyncSender<Command>);
+pub struct Client(SyncSender<Command>, u64);
 impl Client {
+    pub fn peer(&self) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(self.0.clone(), NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+    pub fn close_agent_monitors(&self) -> Result<()> {
+        let owner = self.1;
+        self.execute(move |e| {
+            for bus in &mut e.buses {
+                bus.release_monitor(owner, &mut e.trace);
+            }
+            Ok(())
+        })
+    }
+    // Enqueue and subscribe to this exact transmission in one worker command.
+    // The caller waits outside the bus worker, leaving I/O and the GUI responsive.
+    pub fn submit(
+        &self,
+        args: Value,
+        diagnostic: bool,
+    ) -> Result<(Value, mpsc::Receiver<Result<u64>>)> {
+        let (tx, rx) = mpsc::channel();
+        let accepted = self.execute(move |engine| {
+            engine.check_revision("send", &args)?;
+            if diagnostic && !engine.ws.get(string(&args, "layer")?)?.kind.diagnostic() {
+                return Err("Select a UDS or KWP2000 layer".into());
+            }
+            engine.send(&args, Some(tx))
+        })?;
+        Ok((accepted, rx))
+    }
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::sync_channel::<Command>(64);
         thread::Builder::new()
@@ -368,18 +503,21 @@ impl Client {
                 }
             })
             .expect("commkit worker");
-        Self(tx)
+        Self(tx, 0)
     }
-    pub fn call(&self, method: &str, args: Value) -> Result<Value> {
+    pub fn call(&self, method: &str, mut args: Value) -> Result<Value> {
         match method {
             "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
-            "services" => return Ok(diag::catalog(diag::protocol(&args)?)),
+            "services" => return diag::describe_services(&args),
             "encode" => {
                 let kind = diag::protocol(&args)?;
                 let data = diag::encode(kind, string(&args, "service")?, &args["fields"])?;
                 return Ok(json!({"data": hex(&data)}));
             }
             _ => {}
+        }
+        if method == "can_monitor" {
+            args["owner"] = json!(self.1);
         }
         let method = method.to_owned();
         self.execute(move |engine| engine.call(&method, args))

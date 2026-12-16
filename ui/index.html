@@ -23,10 +23,11 @@
    <div>
     <button class="plain" data-do="save_log">Save .ctlog…<kbd>Ctrl+Shift+S</kbd></button>
     <button class="plain" data-do="load_log">Load .ctlog…<kbd>Ctrl+Shift+O</kbd></button>
-    <div class="small">Export</div>
-    <button class="plain" data-do="export_can" title="All classic CAN data frames across all interfaces">CAN · SavvyCAN (.csv)…</button>
+    <button class="plain" data-do="import_capture" id="ctimport">Import capture…</button>
+    <div class="small" id="ctexports">Export</div>
    </div>
   </details>
+  <button id="ctipc" class="plain" data-do="ipc" title="Local IPC session">IPC…</button>
   <span class="sep"></span><span id="ctfile"></span>
  </div>
  <div class="work">
@@ -44,5 +45,6 @@
  <div id="ctpopup"></div>
 </div>
 <script>const icons=/*ICONS*/;
+const providers=/*FORMATS*/;
 /*SCRIPT*/</script>
 </body></html>

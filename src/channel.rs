@@ -59,6 +59,7 @@ pub struct Channel {
     framing: Framing,
     virtual_bus: bool,
     tx: Option<Vec<u8>>,
+    pub tx_receipt: Option<crate::engine::TxReceipt>,
     tx_frames: Vec<u64>,
     rx_frames: Vec<u64>,
     outstanding: Option<Exchange>,
@@ -93,6 +94,7 @@ impl Channel {
             framing,
             virtual_bus,
             tx: None,
+            tx_receipt: None,
             tx_frames: vec![],
             rx_frames: vec![],
             outstanding: None,
@@ -130,6 +132,7 @@ impl Channel {
         }
     }
     pub fn fail_link(&mut self, reason: &str, trace: &mut Trace) {
+        self.complete_tx(Err(reason.into()));
         if let Framing::Iso(c) = &mut self.framing {
             c.host.reset();
             c.host.take_error();
@@ -150,6 +153,7 @@ impl Channel {
         }
     }
     fn fail_deferred(&mut self, exchange: Option<Exchange>, reason: &str, trace: &mut Trace) {
+        self.complete_tx(Err(reason.into()));
         let note = format!("Queued send failed: {reason}");
         trace.error(&self.layer.id, &note);
         if let Some(ex) = exchange {
@@ -227,9 +231,14 @@ impl Channel {
             self.results.pop_front();
         }
     }
+    fn complete_tx(&mut self, result: Result<u64>) {
+        if let Some(receipt) = self.tx_receipt.take() {
+            let _ = receipt.send(result);
+        }
+    }
     fn tx_completed(&mut self, trace: &mut Trace) {
         let Some(data) = self.tx.take() else { return };
-        trace.record(
+        let seq = trace.record(
             &self.layer.id,
             "TX",
             &data,
@@ -237,6 +246,10 @@ impl Channel {
             "",
             self.request(),
         );
+        // An in-flight tester present can precede a queued transport send.
+        if self.outstanding.is_none() {
+            self.complete_tx(Ok(seq));
+        }
         if let Some(diag) = &self.diag {
             let note = if self.outstanding.as_ref().is_some_and(|x| x.periodic) {
                 "Periodic"
@@ -308,6 +321,9 @@ impl Channel {
             if self.tx.is_some() && matches!(c.host.tx_status(), TxStatus::Failed(_)) {
                 self.tx = None;
                 self.tx_frames.clear();
+                if self.outstanding.is_none() {
+                    self.complete_tx(Err("ISO-TP transmit failed".into()));
+                }
                 self.finish("transport_error", &[], trace);
             }
         }

@@ -1,17 +1,16 @@
 use crate::{
     Result,
-    config::{Kind, Workspace, can_id, id_text},
+    config::{Workspace, can_id, id_text},
     trace::{Capture, Event, MAX_ROWS, Trace},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
 };
 
-// All three writers commit a complete sibling file or leave the old file alone.
+// All writers commit a complete sibling file or leave the old file alone.
 pub fn save<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T>) -> Result<T> {
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
@@ -48,7 +47,11 @@ struct Header {
 pub fn write_log(w: &mut impl Write, workspace: Workspace, capture: &Capture) -> Result<()> {
     let header = Header {
         format: "commtool".into(),
-        version: 1,
+        version: if capture.iter().is_sorted_by_key(|e| e.time) {
+            1
+        } else {
+            2
+        },
         workspace,
         rows: capture.len(),
         lost: capture.lost,
@@ -102,7 +105,11 @@ pub fn read_log(r: impl Read) -> Result<(Workspace, Trace, u64)> {
         .map_err(|e| e.to_string())?;
     let h: Header =
         serde_json::from_slice(&line).map_err(|e| format!("Invalid log header: {e}"))?;
-    if h.format != "commtool" || h.version != 1 || h.rows > MAX_ROWS || h.lost >= (1 << 53) {
+    if h.format != "commtool"
+        || !matches!(h.version, 1 | 2)
+        || h.rows > MAX_ROWS
+        || h.lost >= (1 << 53)
+    {
         return Err("Unsupported log format, version or row count".into());
     }
     h.workspace.validate()?;
@@ -117,7 +124,10 @@ pub fn read_log(r: impl Read) -> Result<(Workspace, Trace, u64)> {
             .map_err(|e| e.to_string())?;
         let row: Event =
             serde_json::from_slice(&line).map_err(|e| format!("Invalid log row {i}: {e}"))?;
-        if !valid(&row) || row.time < time || (i > 1 && row.seq != trace.seq() + 1) {
+        if !valid(&row)
+            || (h.version == 1 && row.time < time)
+            || (i > 1 && row.seq != trace.seq() + 1)
+        {
             return Err(format!("Invalid log data or order at row {i}"));
         }
         time = row.time;
@@ -134,60 +144,15 @@ pub fn read_log(r: impl Read) -> Result<(Workspace, Trace, u64)> {
     Ok((h.workspace, trace, request))
 }
 
-// SavvyCAN native CSV v2 (framefileio.cpp). The reader has eight byte columns
-// and no way to encode FD or remote requests.
-pub fn write_csv(w: &mut impl Write, ws: &Workspace, capture: &Capture) -> Result<(usize, usize)> {
-    let mut buses: HashMap<_, _> = ws
-        .nodes
-        .iter()
-        .filter(|l| l.kind == Kind::Can)
-        .enumerate()
-        .map(|(n, l)| (l.id.as_str(), n))
-        .collect();
-    let (mut written, mut skipped) = (0, 0);
-    writeln!(
-        w,
-        "Time Stamp,ID,Extended,Dir,Bus,LEN,D1,D2,D3,D4,D5,D6,D7,D8"
-    )
-    .map_err(|e| e.to_string())?;
-    for row in capture.iter().filter(|e| !e.can.is_empty()) {
-        if row.fd || row.rtr || row.data.len() > 23 {
-            skipped += 1;
-            continue;
-        }
-        let next = buses.len();
-        let bus = buses.entry(&row.id).or_insert(next);
-        let dir = if row.dir == "TX" { "Tx" } else { "Rx" };
-        let mut bytes = row.data.split_ascii_whitespace();
-        write!(
-            w,
-            "{},{:0>8},{},{},{},{},",
-            row.time,
-            row.can,
-            row.can.len() == 8,
-            dir,
-            bus,
-            (row.data.len() + 1) / 3
-        )
-        .map_err(|e| e.to_string())?;
-        for _ in 0..8 {
-            write!(w, "{},", bytes.next().unwrap_or("00")).map_err(|e| e.to_string())?;
-        }
-        writeln!(w).map_err(|e| e.to_string())?;
-        written += 1;
-    }
-    if written == 0 {
-        return Err(format!(
-            "No classic CAN data frames ({skipped} FD/RTR skipped)"
-        ));
-    }
-    Ok((written, skipped))
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::{engine::Client, io::Packet};
+    use crate::{
+        config::Kind,
+        engine::Client,
+        formats::{Export, provider},
+        io::Packet,
+    };
     use commkit_link_can::CanFrame;
     use serde_json::json;
     use std::time::Instant;
@@ -263,7 +228,10 @@ pub mod tests {
         );
         let mut buf = vec![];
         assert_eq!(
-            write_csv(&mut buf, &Workspace::demo(), &trace.capture).unwrap(),
+            provider("csv")
+                .unwrap()
+                .try_to_file(&mut buf, &Export::new(&Workspace::demo(), &trace.capture))
+                .unwrap(),
             (2, 2)
         );
         let times: Vec<_> = trace.capture.iter().map(|e| e.time).collect();
@@ -329,7 +297,11 @@ pub mod tests {
         let now = Instant::now();
         let csv = path.with_extension("csv");
         assert_eq!(
-            save(&csv, |w| write_csv(w, &Workspace::demo(), &trace.capture)).unwrap(),
+            save(&csv, |w| provider("csv").unwrap().try_to_file(
+                w,
+                &Export::new(&Workspace::demo(), &trace.capture)
+            ))
+            .unwrap(),
             (500000, 0)
         );
         eprintln!("CSV in {:?}", now.elapsed());

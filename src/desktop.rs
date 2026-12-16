@@ -1,4 +1,4 @@
-use crate::{Result, engine::Client, logfile, read_workspace};
+use crate::{Result, engine::Client, formats, logfile, read_workspace};
 use serde_json::{Value, json};
 use std::{path::Path, sync::mpsc, thread};
 use tao::{
@@ -33,16 +33,49 @@ fn html() -> String {
     let page = include_str!("../ui/index.html")
         .replace("/*STYLE*/", include_str!("../ui/app.css"))
         .replace("/*ICONS*/", &icons.to_string())
+        .replace("/*FORMATS*/", &formats::catalog().to_string())
         .replace("/*SCRIPT*/", include_str!("../ui/app.js"));
     #[cfg(target_os = "macos")]
     let page = page.replace("Ctrl+", "⌘+");
     page
 }
 fn dispatch(client: &Client, method: &str, args: Value) -> Result<Value> {
+    if method == "import_capture" {
+        let revision = args["revision"]
+            .as_u64()
+            .ok_or("Missing workspace revision")?;
+        let mut dialog = rfd::FileDialog::new();
+        let extensions = formats::PROVIDERS
+            .iter()
+            .flat_map(|p| p.supported_extensions().iter().copied())
+            .collect::<Vec<_>>();
+        dialog = dialog.add_filter("CAN captures", &extensions);
+        for provider in formats::PROVIDERS {
+            dialog = dialog.add_filter(provider.name(), provider.supported_extensions());
+        }
+        let Some(path) = dialog.pick_file() else {
+            return Ok(Value::Null);
+        };
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .ok_or("Missing capture extension")?;
+        let provider = formats::provider(ext)?;
+        let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let import =
+            provider.try_from_file(&mut std::io::BufReader::with_capacity(256 * 1024, file))?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut state = client.import(revision, &name, import)?;
+        state["file"] = json!(name);
+        return Ok(state);
+    }
     let (label, ext) = match method {
         "save" | "load" => ("Commtool configuration", "ctcfg"),
         "save_log" | "load_log" => ("Commtool log", "ctlog"),
-        "export_can" => ("SavvyCAN CSV", "csv"),
+        "export_capture" => {
+            let ext = args["extension"].as_str().ok_or("Missing export format")?;
+            (formats::provider(ext)?.name(), ext)
+        }
         _ => return client.call(method, args),
     };
     let revision = args["revision"]
@@ -92,8 +125,10 @@ fn dispatch(client: &Client, method: &str, args: Value) -> Result<Value> {
             logfile::save(&path, |w| logfile::write_log(w, ws, &capture))?;
             Ok(json!({"file":name,"rows":capture.len(),"lost":capture.lost}))
         }
-        "export_can" => {
-            let (rows, skipped) = logfile::save(&path, |w| logfile::write_csv(w, &ws, &capture))?;
+        "export_capture" => {
+            let provider = formats::provider(ext)?;
+            let source = formats::Export::new(&ws, &capture);
+            let (rows, skipped) = logfile::save(&path, |w| provider.try_to_file(w, &source))?;
             Ok(json!({"file":name,"rows":rows,"skipped":skipped}))
         }
         _ => {
@@ -295,7 +330,12 @@ fn open_monitor(
     Ok(())
 }
 
-pub fn run(client: Client) -> Result<()> {
+pub fn run(client: Client, listen: Option<String>) -> Result<()> {
+    use crate::ipc::Server;
+    let server = listen
+        .map(|name| Server::start(client.clone(), &name))
+        .transpose()?;
+    let ipc = std::sync::Arc::new(std::sync::Mutex::new(server));
     use tao::platform::run_return::EventLoopExtRunReturn;
     let mut event_loop = EventLoopBuilder::<UiEvent>::with_user_event();
     #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -316,12 +356,26 @@ pub fn run(client: Client) -> Result<()> {
     let proxy = event_loop.create_proxy();
     let (tx, rx) = mpsc::channel::<(WindowId, String)>();
     let worker = client.clone();
+    let sessions = ipc.clone();
     thread::spawn(move || {
         for (window_id, raw) in rx {
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
             let method = value["method"].as_str().unwrap_or_default();
+            if matches!(method, "ipc_start" | "ipc_stop" | "ipc_status") {
+                let result = match Server::control(
+                    &mut sessions.lock().unwrap(),
+                    &worker,
+                    method,
+                    &value["args"],
+                ) {
+                    Ok(v) => json!({"id":value["id"],"value":v}),
+                    Err(e) => json!({"id":value["id"],"error":e}),
+                };
+                let _ = proxy.send_event(UiEvent::Reply(window_id, result));
+                continue;
+            }
             #[cfg(test)]
             if method == "monitor_test_done" {
                 let _ = proxy.send_event(UiEvent::Dismiss(window_id));
@@ -337,7 +391,7 @@ pub fn run(client: Client) -> Result<()> {
             }
             let file_op = matches!(
                 method,
-                "save" | "load" | "save_log" | "load_log" | "export_can"
+                "save" | "load" | "save_log" | "load_log" | "import_capture" | "export_capture"
             );
             let client = worker.clone();
             let proxy = proxy.clone();
@@ -385,6 +439,13 @@ pub fn run(client: Client) -> Result<()> {
         if(!/^\d{2}:\d{2}:\d{2}\.\d{6}$/.test(first)) throw Error('Invalid trace clock: '+first);
         await wait(()=>clock()!==first);
         if(!retained){
+            await action('ipc');
+            el('ipcname').value='desktop-test-'+Date.now();
+            await apply();
+            if(!(await rpc('ipc_status'))?.endpoint) throw Error('IPC failed to start');
+            await action('ipc');
+            await apply();
+            if(await rpc('ipc_status')) throw Error('IPC failed to stop');
             await action('time');
             await wait(()=>/^\d{2}:\d{2}:\d{8}$/.test(clock()));
             await action('time');
@@ -632,6 +693,7 @@ pub fn run(client: Client) -> Result<()> {
             _ => {}
         }
     });
+    ipc.lock().unwrap().take();
     for popup in monitors.values() {
         client.call("monitor_close", json!({"layer":popup.layer}))?;
     }
@@ -646,7 +708,7 @@ pub fn run(client: Client) -> Result<()> {
 fn desktop_exchange() {
     let client = Client::spawn();
     client.call("demo", json!({})).unwrap();
-    run(client).unwrap()
+    run(client, None).unwrap()
 }
 
 #[test]
@@ -662,5 +724,5 @@ fn desktop_exchange_scale() {
     client
         .call("interface_connect", json!({"layer":"a"}))
         .unwrap();
-    run(client).unwrap()
+    run(client, None).unwrap()
 }
