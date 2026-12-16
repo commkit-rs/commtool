@@ -6,6 +6,16 @@ fn load(ext: &str, data: &[u8]) -> Result<Import> {
 }
 
 #[test]
+fn signed_csv_uses_earliest_timestamp() {
+    let csv=b"Time Stamp,ID,Extended,Dir,Bus,LEN,D1\n-100,123,false,Rx,0,1,AA\n-350,124,false,Rx,0,1,BB\n12,125,false,Rx,0,1,CC\n";
+    let import = load("csv", csv).unwrap();
+    assert_eq!(
+        import.frames.iter().map(|f| f.time).collect::<Vec<_>>(),
+        [0, 250, 362]
+    );
+}
+
+#[test]
 fn roundtrip_supported_can_types() {
     let mut trace = Trace::new();
     for (i, (id, fd, brs, rtr, n)) in [

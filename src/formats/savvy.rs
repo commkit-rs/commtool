@@ -13,6 +13,10 @@ impl ImportExportProvider for SavvyCan {
     fn try_from_file(&self, input: &mut dyn BufRead) -> Result<Import> {
         let mut result = Import::default();
         let mut has_dir = None;
+        // SavvyCAN can export signed microseconds. The earliest row may occur
+        // anywhere in the file, so apply one common offset after parsing.
+        let mut timestamps = Vec::new();
+        let mut origin = 0i64;
         lines(input, |line| {
             let mut fields = line.split(',').map(|v| v.trim().trim_matches('"'));
             let mut next = || fields.next().ok_or("Missing CSV field");
@@ -34,7 +38,11 @@ impl ImportExportProvider for SavvyCan {
                 has_dir = Some(dir);
                 return Ok(());
             };
-            let time = next()?.parse().map_err(err)?;
+            let time = next()?
+                .parse::<i64>()
+                .map_err(|_| "Invalid microsecond timestamp")?;
+            origin = origin.min(time);
+            timestamps.push(time);
             let raw = next()?;
             let extended = match next()?.to_ascii_lowercase().as_str() {
                 "true" | "1" => true,
@@ -52,12 +60,15 @@ impl ImportExportProvider for SavvyCan {
             let frame = CanFrame::new(id(raw, extended)?, len > 8, false, false, &data)
                 .map_err(|e| format!("Invalid CAN frame: {e:?}"))?;
             result.add(Frame {
-                time,
+                time: 0,
                 bus,
                 dir,
                 frame,
             })
         })?;
+        for (row, timestamp) in result.frames.iter_mut().zip(timestamps) {
+            row.time = timestamp.abs_diff(origin);
+        }
         result.finish()?;
         Ok(result)
     }

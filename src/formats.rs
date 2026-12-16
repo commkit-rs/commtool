@@ -71,15 +71,15 @@ impl Import {
         if self.frames.len() >= MAX_ROWS {
             return Err("Capture exceeds the row limit".into());
         }
-        if row.time >= (1 << 53) {
-            return Err("Timestamp exceeds the supported range".into());
-        }
         self.frames.push(row);
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
         if self.frames.is_empty() {
             return Err("No supported CAN frames in file".into());
+        }
+        if self.frames.iter().any(|row| row.time >= (1 << 53)) {
+            return Err("Timestamp exceeds the supported range".into());
         }
         self.frames.sort_by_key(|r| r.time);
         Ok(())
