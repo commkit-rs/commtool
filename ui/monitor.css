@@ -1,0 +1,178 @@
+#ctdesk.monitor {
+  --up: light-dark(#b3e8c8, #18583b);
+  --down: light-dark(#ffc6c3, #772f36);
+  --quiet: light-dark(#85909d, #808998);
+  --row: 28px;
+}
+#ctdesk.monitor.show-bits {
+  --row: 43px;
+}
+#ctdesk.monitor .toolbar {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+#ctdesk.monitor .menu > div {
+  display: grid;
+  gap: 10px;
+  width: 252px;
+  padding: 12px;
+}
+#ctdesk.monitor .menu label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+}
+#ctdesk.monitor .menu :is(input[type=number], select) {
+  margin-left: auto;
+  width: 103px;
+}
+#ctdesk.monitor input[type=checkbox] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--blue);
+}
+#ctdesk.monitor .menu button {
+  width: auto;
+  flex: 1;
+  justify-content: center;
+}
+#toggle {
+  width: 84px;
+}
+#learning, #error {
+  color: var(--warn);
+}
+#learning {
+  font-variant-numeric: tabular-nums;
+  padding-right: 4px;
+}
+#grid {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: auto;
+  overflow-anchor: none;
+  scrollbar-width: thin;
+}
+#grid .sheet {
+  width: max-content;
+  min-width: 100%;
+}
+#rows {
+  position: relative;
+  user-select: text;
+}
+#grid .line {
+  --surface: var(--paper);
+  display: flex;
+  align-items: stretch;
+  height: var(--row);
+  white-space: nowrap;
+  background: var(--surface);
+  border-bottom: 1px solid var(--rule);
+}
+#grid .line:hover {
+  --surface: var(--sel);
+}
+#grid .header {
+  --surface: var(--panel);
+  height: 30px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  color: var(--muted);
+  border-color: var(--line);
+  font-weight: 600;
+  font-size: 12px;
+}
+#grid .metadata {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: grid;
+  flex: none;
+  grid-template-columns: 88px 140px 47px 112px 85px;
+  align-items: center;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+#grid .metadata span:first-child {
+  font-weight: 600;
+}
+#grid .metadata span {
+  padding-inline: 10px;
+}
+#grid .metadata span:nth-last-child(-n+2) {
+  text-align: right;
+}
+#grid .data-title {
+  position: sticky;
+  left: 473px;
+  align-self: center;
+  padding-left: 12px;
+}
+#grid .payload {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 9px;
+}
+#grid .byte {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+}
+#grid .hex {
+  display: block;
+  padding: 1px 4px;
+  border-radius: 2px;
+  text-align: center;
+}
+#grid .bits {
+  display: flex;
+  gap: 1px;
+  padding: 0 4px;
+}
+#grid .bits i {
+  width: 7px;
+  height: 8px;
+  border: 1px solid currentColor;
+  border-radius: 1px;
+}
+#grid .bits .on {
+  background: currentColor;
+}
+#grid .quiet {
+  color: var(--quiet);
+}
+#grid .hex.up, #grid .hex.down {
+  font-weight: 600;
+}
+#grid .hex.up {
+  background: var(--up);
+  color: light-dark(#065632, #abffd2);
+}
+#grid .hex.down {
+  background: var(--down);
+  color: light-dark(#93201c, #ffcdca);
+}
+#grid .bits .up {
+  color: light-dark(#078746, #53df96);
+}
+#grid .bits .down {
+  color: light-dark(#d32a27, #ff716c);
+  background: var(--down);
+}
+#empty {
+  position: absolute;
+  inset: 48% 0 auto;
+  text-align: center;
+}
+#ctdesk.monitor #name {
+  max-width: 35%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  color: var(--ink);
+}

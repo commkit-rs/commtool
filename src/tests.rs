@@ -214,6 +214,50 @@ fn classic_and_fd_transports_share_the_same_interface_and_ids() {
     );
 }
 #[test]
+fn can_monitor_tracks_only_its_bus_and_restores_filters() {
+    let mut e = bench();
+    let mut ws = json!(e.ws);
+    ws["nodes"][0]["filters"] = json!([]);
+    e.call("workspace_apply", json!({"workspace":ws})).unwrap();
+    let args = json!({"layer":"a"});
+    let before = e.call("filters", args.clone()).unwrap();
+    for layer in ["u", "t", "d"] {
+        assert!(e.call("monitor_open", json!({"layer":layer})).is_err());
+    }
+    e.call("monitor_open", args.clone()).unwrap();
+    let open = e.call("filters", args.clone()).unwrap();
+    assert_eq!(open["combined"].as_array().unwrap().len(), 2);
+    assert_eq!(open["stores"], before["stores"]);
+    inject(&mut e, "456", "AA");
+    inject(&mut e, "00000123", "00");
+    inject(&mut e, "123", "08");
+    inject(&mut e, "000000FF", "FF");
+    assert!(events(&mut e).is_empty());
+    e.call(
+        "virtual_receive",
+        json!({"layer":"b","can_id":"321","data":"00"}),
+    )
+    .unwrap();
+    e.call("send", json!({"layer":"a","can_id":"123","data":"07"}))
+        .unwrap();
+    for _ in 0..5 {
+        e.poll();
+    }
+    let page = e.call("monitor_update", args.clone()).unwrap();
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["000000FF", "123", "00000123", "456"]
+    );
+    assert_eq!(rows[1]["count"], 2);
+    assert_eq!(rows[1]["dir"], "TX");
+    assert_eq!(rows[1]["time"], events(&mut e).last().unwrap()["time"]);
+    e.call("monitor_close", args.clone()).unwrap();
+    assert_eq!(e.call("filters", args).unwrap(), before);
+}
+#[test]
 fn filter_reduction_and_membership() {
     let mut e = bench();
     let view = e.call("filters", json!({"layer":"d"})).unwrap();

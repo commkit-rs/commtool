@@ -5,7 +5,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    window::{Window, WindowBuilder, WindowId},
 };
 use wry::WebViewBuilder;
 
@@ -145,18 +145,21 @@ fn configuration_file_roundtrip() {
     assert_eq!(config["columns"], ws["columns"]);
     assert_eq!(config["device_names"], ws["device_names"]);
 }
-pub fn run(client: Client) -> Result<()> {
-    use tao::platform::run_return::EventLoopExtRunReturn;
-    let mut event_loop = EventLoopBuilder::<String>::with_user_event();
-    #[cfg(all(test, any(windows, target_os = "linux")))]
-    {
-        #[cfg(target_os = "linux")]
-        use tao::platform::unix::EventLoopBuilderExtUnix;
-        #[cfg(windows)]
-        use tao::platform::windows::EventLoopBuilderExtWindows;
-        event_loop.with_any_thread(true);
-    }
-    let mut event_loop = event_loop.build();
+enum UiEvent {
+    Open(Value),
+    Reply(WindowId, Value),
+    Dismiss(WindowId),
+}
+
+struct Popup {
+    view: wry::WebView,
+    window: Window,
+    layer: String,
+}
+
+type Sender = mpsc::Sender<(WindowId, String)>;
+
+fn window_builder() -> Result<WindowBuilder> {
     let builder = WindowBuilder::new();
     #[cfg(windows)]
     let builder = {
@@ -179,31 +182,164 @@ pub fn run(client: Client) -> Result<()> {
             tao::window::Icon::from_rgba(rgba.to_vec(), 64, 64).map_err(|e| e.to_string())?;
         builder.with_window_icon(Some(icon))
     };
-    let window = builder
-        // WebKitGTK pauses animation frames for unmapped windows.
-        .with_visible(!cfg!(all(test, windows)))
+    Ok(builder.with_visible(!cfg!(all(test, windows))))
+}
+
+fn webview(window: &Window, document: String, tx: Sender) -> Result<wry::WebView> {
+    let id = window.id();
+    // WebView2 reports NavigateToString as a data URL on Windows.
+    let initial = std::cell::Cell::new(true);
+    let builder = WebViewBuilder::new()
+        .with_html(document)
+        .with_navigation_handler(move |url| {
+            (url == "about:blank" || url.starts_with("data:text/html")) && initial.replace(false)
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_ipc_handler(move |message| {
+            let _ = tx.send((id, message.body().to_owned()));
+        });
+    #[cfg(target_os = "linux")]
+    let view = {
+        // Embed the WebKitGTK widget directly for Wayland and X11.
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(
+            window
+                .default_vbox()
+                .ok_or("Missing GTK window container")?,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let view = builder.build(window);
+    view.map_err(|e| e.to_string())
+}
+
+fn monitor_html(layer: &str) -> String {
+    let icons = json!({
+        "eye":include_str!("../resources/passive.svg"),
+        "hide":include_str!("../resources/hide.svg"),
+        "pause":include_str!("../resources/pause.svg"),
+        "play":include_str!("../resources/play.svg"),
+        "clock":include_str!("../resources/clock.svg"),
+    });
+    let page = include_str!("../ui/monitor.html")
+        .replace("/*STYLE*/", include_str!("../ui/app.css"))
+        .replace("/*MONITOR*/", include_str!("../ui/monitor.css"))
+        .replace("/*ICONS*/", &icons.to_string())
+        .replace(
+            "/*LAYER*/",
+            &json!(layer).to_string().replace('<', "\\u003c"),
+        )
+        .replace("/*SCRIPT*/", include_str!("../ui/monitor.js"));
+    #[cfg(test)]
+    let page = page.replace("</body>", r#"<script>
+    (async () => {
+        const wait = async test => {
+            const end = performance.now() + 5000;
+            while (!test()) {
+                if (performance.now() > end) throw Error(test.toString());
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+        };
+        await wait(() => body.querySelector('.hex')?.textContent === '81');
+        el('mode').value = 'Delta';
+        el('keep').value = '10000';
+        el('keep').dispatchEvent(new Event('change', {bubbles:true}));
+        el('bits').click();
+        await wait(() => body.querySelectorAll('.bits i').length === 8);
+        if (body.querySelectorAll('.on.up').length !== 2 || !body.querySelector('.hex.up') ||
+            body.firstChild.offsetHeight !== 43 || !body.querySelector('.bits i').offsetWidth)
+            throw Error('CAN monitor bits or delta highlighting');
+        el('toggle').click();
+        await wait(() => el('status').textContent === 'Paused');
+        el('toggle').click();
+        await wait(() => el('status').textContent.startsWith('Live'));
+        window.ipc.postMessage(JSON.stringify({method:'monitor_test_done'}));
+    })().catch(e => window.ipc.postMessage(JSON.stringify({method:'desktop_report',args:String(e)})));
+    </script></body>"#);
+    page
+}
+
+fn open_monitor(
+    target: &tao::event_loop::EventLoopWindowTarget<UiEvent>,
+    client: &Client,
+    tx: &Sender,
+    monitors: &mut std::collections::HashMap<WindowId, Popup>,
+    args: Value,
+) -> Result<()> {
+    let layer = crate::engine::string(&args, "layer")?.to_owned();
+    if let Some(popup) = monitors.values().find(|p| p.layer == layer) {
+        popup.window.set_minimized(false);
+        popup.window.set_focus();
+        return Ok(());
+    }
+    let name = client.call("monitor_open", args)?;
+    let create = || -> Result<Popup> {
+        let window = window_builder()?
+            .with_title(format!("CAN Monitor · {}", name.as_str().unwrap_or(&layer)))
+            .with_inner_size(LogicalSize::new(1040., 560.))
+            .with_min_inner_size(LogicalSize::new(640., 350.))
+            .build(target)
+            .map_err(|e| e.to_string())?;
+        let view = webview(&window, monitor_html(&layer), tx.clone())?;
+        Ok(Popup {
+            view,
+            window,
+            layer: layer.clone(),
+        })
+    };
+    let popup = create().inspect_err(|_| {
+        let _ = client.call("monitor_close", json!({"layer":layer}));
+    })?;
+    monitors.insert(popup.window.id(), popup);
+    Ok(())
+}
+
+pub fn run(client: Client) -> Result<()> {
+    use tao::platform::run_return::EventLoopExtRunReturn;
+    let mut event_loop = EventLoopBuilder::<UiEvent>::with_user_event();
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    {
+        #[cfg(target_os = "linux")]
+        use tao::platform::unix::EventLoopBuilderExtUnix;
+        #[cfg(windows)]
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        event_loop.with_any_thread(true);
+    }
+    let mut event_loop = event_loop.build();
+    let window = window_builder()?
         .with_title("Commtool")
         .with_inner_size(LogicalSize::new(1180., 770.))
         .with_min_inner_size(LogicalSize::new(800., 620.))
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<(WindowId, String)>();
+    let worker = client.clone();
     thread::spawn(move || {
-        for raw in rx {
+        for (window_id, raw) in rx {
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
             let method = value["method"].as_str().unwrap_or_default();
             #[cfg(test)]
+            if method == "monitor_test_done" {
+                let _ = proxy.send_event(UiEvent::Dismiss(window_id));
+                continue;
+            }
+            #[cfg(test)]
             if method == "desktop_report" {
                 eprintln!("WebView {}", value["args"]);
+            }
+            if method == "monitor_open" {
+                let _ = proxy.send_event(UiEvent::Open(value));
+                continue;
             }
             let file_op = matches!(
                 method,
                 "save" | "load" | "save_log" | "load_log" | "export_can"
             );
-            let client = client.clone();
+            let client = worker.clone();
             let proxy = proxy.clone();
             let respond = move || {
                 let id = &value["id"];
@@ -212,7 +348,13 @@ pub fn run(client: Client) -> Result<()> {
                     Ok(v) => json!({"id":id,"value":v}),
                     Err(e) => json!({"id":id,"error":e}),
                 };
-                let _ = proxy.send_event(format!("window.reply({result})"));
+                let event =
+                    if method == "monitor_update" && result.get("value") == Some(&Value::Null) {
+                        UiEvent::Dismiss(window_id)
+                    } else {
+                        UiEvent::Reply(window_id, result)
+                    };
+                let _ = proxy.send_event(event);
             };
             // File pickers and disk I/O must not stall traffic or GUI updates.
             if file_op {
@@ -401,42 +543,29 @@ pub fn run(client: Client) -> Result<()> {
             await action('remove-device');
             await apply();
             if(roots().length||ws.device_names?.[device]||!connection(node('a')).connected) throw Error('Removing module');
+            select('u');
+            if(q('head').querySelector('[data-do=monitor]')) throw Error('UART monitor');
+            select('a');
+            if(!q('head').querySelector('[data-do=monitor]')) throw Error('Missing CAN monitor');
+            await action('monitor');
+            await rpc('virtual_receive',{layer:'a',can_id:'123',data:'00'});
+            await rpc('virtual_receive',{layer:'a',can_id:'123',data:'81'});
+            while((await rpc('filters',{layer:'a'})).monitoring) {
+                await new Promise(resolve=>setTimeout(resolve,25));
+            }
         }
         window.ipc.postMessage(JSON.stringify({method:'desktop_ready',id:98765}));
     } catch(e) {report({error:String(e),status:q('status').textContent,selection,total,scheduled})}
  })();
  </script></body>"##,
     );
-    // WebView2 reports NavigateToString as a data URL on Windows.
-    let initial = std::cell::Cell::new(true);
-    let builder = WebViewBuilder::new()
-        .with_html(document)
-        .with_navigation_handler(move |url| {
-            (url == "about:blank" || url.starts_with("data:text/html")) && initial.replace(false)
-        })
-        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_ipc_handler(move |message| {
-            let _ = tx.send(message.body().to_owned());
-        });
-    #[cfg(target_os = "linux")]
-    let view = {
-        // Embed the WebKitGTK widget directly for Wayland and X11.
-        use tao::platform::unix::WindowExtUnix;
-        use wry::WebViewBuilderExtUnix;
-        builder.build_gtk(
-            window
-                .default_vbox()
-                .ok_or("Missing GTK window container")?,
-        )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let view = builder.build(&window);
-    let view = view.map_err(|e| e.to_string())?;
+    let view = webview(&window, document, tx.clone())?;
+    let mut monitors = std::collections::HashMap::<WindowId, Popup>::new();
     #[cfg(test)]
     let mut ready = false;
     #[cfg(test)]
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    event_loop.run_return(|event, _, flow| {
+    event_loop.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
         #[cfg(test)]
         {
@@ -448,23 +577,64 @@ pub fn run(client: Client) -> Result<()> {
         }
         match event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *flow = ControlFlow::Exit,
-            Event::UserEvent(script) => {
+            }
+            | Event::UserEvent(UiEvent::Dismiss(window_id)) => {
+                if window_id == window.id() {
+                    *flow = ControlFlow::Exit;
+                } else if let Some(popup) = monitors.get(&window_id) {
+                    match client.call("monitor_close", json!({"layer":popup.layer})) {
+                        Ok(_) => {
+                            monitors.remove(&window_id);
+                        }
+                        Err(e) => {
+                            let _ = popup
+                                .view
+                                .evaluate_script(&format!("showError({})", json!(e)));
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(UiEvent::Open(request)) => {
+                let id = &request["id"];
+                let result = match open_monitor(
+                    target,
+                    &client,
+                    &tx,
+                    &mut monitors,
+                    request["args"].clone(),
+                ) {
+                    Ok(()) => json!({"id":id,"value":true}),
+                    Err(e) => json!({"id":id,"error":e}),
+                };
+                let _ = view.evaluate_script(&format!("window.reply({result})"));
+            }
+            Event::UserEvent(UiEvent::Reply(window_id, result)) => {
                 #[cfg(test)]
-                if script.contains("\"id\":98765") {
+                if result["id"] == 98765 && window_id == window.id() {
                     ready = true;
                     *flow = ControlFlow::Exit;
                     return;
                 }
-                if let Err(e) = view.evaluate_script(&script) {
+                let target = if window_id == window.id() {
+                    &view
+                } else if let Some(popup) = monitors.get(&window_id) {
+                    &popup.view
+                } else {
+                    return;
+                };
+                if let Err(e) = target.evaluate_script(&format!("window.reply({result})")) {
                     eprintln!("WebView: {e}")
                 }
             }
             _ => {}
         }
     });
+    for popup in monitors.values() {
+        client.call("monitor_close", json!({"layer":popup.layer}))?;
+    }
     #[cfg(test)]
     assert!(ready, "WebView did not complete the virtual exchange");
     Ok(())

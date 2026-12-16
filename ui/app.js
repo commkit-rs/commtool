@@ -523,6 +523,7 @@ function heading() {
       ? '<span class="passive" title="Passive via ' + esc(inherited.name) + '">' + icon('passive') + '</span>'
       : '') +
     mode +
+    (n.type === 'CAN' ? act('monitor', 'Monitor', '', 'title="Open CAN Monitor with all CAN IDs"') : '') +
     columns +
     (root(n).type === 'CAN' ? act('filters', 'Filters…') : '') +
     act('config', 'Configure…') +
@@ -1648,7 +1649,8 @@ async function filters() {
     counts +
     ' subscriptions → ' +
     manager.combined.length +
-    ' combined filters</span></div>';
+    ' combined filters</span></div>' +
+    (manager.monitoring ? '<div class="small">CAN Monitor accepts all standard and extended IDs. Layer subscriptions are unchanged.</div>' : '');
   const combined = manager.combined.map((f, i) => row('Filter ' + (i + 1), f));
   dialog(
     'filters',
@@ -1892,6 +1894,9 @@ async function action(a, b, e) {
     }
     case 'config':
       config();
+      break;
+    case 'monitor':
+      await rpc('monitor_open', { layer: n.id, revision });
       break;
     case 'filters':
       await filters();

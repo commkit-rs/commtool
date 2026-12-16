@@ -168,7 +168,18 @@ impl Trace {
             rtr: false,
         })
     }
+    #[cfg(all(feature = "desktop", test))]
     pub fn wire(&mut self, id: &str, dir: &'static str, p: &Packet, req: Option<u64>) -> u64 {
+        self.wire_at(id, dir, p, req, self.timestamp_us())
+    }
+    pub fn wire_at(
+        &mut self,
+        id: &str,
+        dir: &'static str,
+        p: &Packet,
+        req: Option<u64>,
+        time: u64,
+    ) -> u64 {
         let frame = if let Packet::Frame(f) = p {
             Some(f)
         } else {
@@ -176,7 +187,7 @@ impl Trace {
         };
         self.push(Event {
             seq: self.seq + 1,
-            time: self.timestamp_us(),
+            time,
             id: id.into(),
             dir: dir.into(),
             data: hex(p.data()),

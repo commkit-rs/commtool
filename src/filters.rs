@@ -83,13 +83,19 @@ impl Bank {
         self.owners.push((id.into(), h));
         Ok(())
     }
-    pub fn install(&self, port: &mut Port) -> Result<()> {
+    fn effective(&self, monitoring: bool) -> &[Filter] {
+        const OPEN: [Filter; 2] = [Filter::all_standard(), Filter::all_extended()];
+        if monitoring {
+            &OPEN
+        } else {
+            &self.manager.backend().active
+        }
+    }
+    pub fn install(&self, port: &mut Port, monitoring: bool) -> Result<()> {
         if let Port::Can(link) = port {
             link.begin();
             let result = self
-                .manager
-                .backend()
-                .active
+                .effective(monitoring)
                 .iter()
                 .try_for_each(|f| link.add(*f))
                 .and_then(|()| link.commit());
@@ -116,12 +122,12 @@ impl Bank {
             .skip(1)
             .map(|(_, store)| store.matches(f))
     }
-    pub fn view(&self, ws: &Workspace, online: bool) -> Value {
+    pub fn view(&self, ws: &Workspace, online: bool, monitoring: bool) -> Value {
         let entries=self.manager.subscriptions().map(|(h,store)|{
  let id=&self.owners.iter().find(|(_,handle)|*handle==h).unwrap().0;
  let delegates=ws.children(id).filter(|n|n.kind.diagnostic()).map(|n|&n.id).collect::<Vec<_>>();
  json!({"layer":id,"inherited_by":delegates,"filters":store.filters().iter().map(describe).collect::<Vec<_>>()})
  }).collect::<Vec<_>>();
-        json!({"applied":online,"store_capacity":STORES,"filter_capacity":ENTRIES,"stores":entries,"combined":self.manager.backend().active.iter().map(describe).collect::<Vec<_>>()})
+        json!({"applied":online,"monitoring":monitoring,"store_capacity":STORES,"filter_capacity":ENTRIES,"stores":entries,"combined":self.effective(monitoring).iter().map(describe).collect::<Vec<_>>()})
     }
 }

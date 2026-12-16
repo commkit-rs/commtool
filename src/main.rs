@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, feature = "desktop", not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod bus;
 mod channel;
 mod config;
@@ -14,6 +19,7 @@ mod desktop;
 #[cfg(feature = "desktop")]
 mod logfile;
 mod mcp;
+mod monitor;
 #[cfg(test)]
 mod tests;
 use serde_json::{Value, json};
@@ -95,6 +101,23 @@ fn run() -> Result<()> {
     }
 }
 fn main() -> std::process::ExitCode {
+    #[cfg(all(windows, feature = "desktop", not(test)))]
+    if env::args_os().len() > 1 {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::Console::{
+                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+            },
+        };
+        // Reuse the invoking terminal for CLI output. Leave inherited MCP pipes alone.
+        // SAFETY: Both calls take documented constants and require no borrowed pointers.
+        unsafe {
+            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

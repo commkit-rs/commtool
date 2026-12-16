@@ -4,6 +4,7 @@ use crate::{
     config::{Kind, Layer, Workspace, can_id},
     filters::Bank,
     io::{Fault, Packet, Port},
+    monitor::Monitor,
     trace::Trace,
 };
 use commkit::{Instant, TxToken};
@@ -26,6 +27,7 @@ pub struct Bus {
     pub cfg: Layer,
     pub channels: Vec<Channel>,
     pub filters: Option<Bank>,
+    pub monitor: Option<Monitor>,
     port: Option<Port>,
     lease: Option<crate::io::Lease>,
     flight: Option<Flight>,
@@ -49,6 +51,7 @@ impl Bus {
         Ok(Self {
             cfg: cfg.clone(),
             filters,
+            monitor: None,
             channels,
             port: None,
             lease: None,
@@ -90,13 +93,19 @@ impl Bus {
                 .all(|(a, b)| a.layer == b.layer && a.diag == b.diag)
     }
     pub fn reuse(&mut self, old: &mut Self) -> Result<()> {
+        if self.cfg.kind == Kind::Can
+            && self.cfg.device == old.cfg.device
+            && self.cfg.interface == old.cfg.interface
+        {
+            self.monitor = old.monitor.take();
+        }
         if !self.same_device(old) || !old.online() {
             return Ok(());
         }
         if let Some(bank) = &self.filters
             && !old.recovering()
         {
-            bank.install(old.port.as_mut().unwrap())?
+            bank.install(old.port.as_mut().unwrap(), self.monitor.is_some())?
         }
         self.retry_at = old.retry_at;
         self.error = old.error.take();
@@ -121,11 +130,24 @@ impl Bus {
         }
         let (mut port, lease) = Port::open(&self.cfg, devices, extended)?;
         if let Some(bank) = &self.filters {
-            bank.install(&mut port)?
+            bank.install(&mut port, self.monitor.is_some())?
         }
         self.port = Some(port);
         self.lease = Some(lease);
         self.error = None;
+        Ok(())
+    }
+    pub fn set_monitor(&mut self, open: bool) -> Result<()> {
+        let bank = self.filters.as_ref().ok_or("Select a CAN interface")?;
+        if open == self.monitor.is_some() {
+            return Ok(());
+        }
+        if !self.recovering()
+            && let Some(port) = &mut self.port
+        {
+            bank.install(port, open)?;
+        }
+        self.monitor = open.then(Monitor::default);
         Ok(())
     }
     pub fn disconnect(&mut self, reason: Option<String>) {
@@ -168,12 +190,17 @@ impl Bus {
         Ok(())
     }
     pub fn receive(&mut self, p: &Packet, trace: &mut Trace) {
+        // The monitor receives everything. Existing log and channel subscriptions stay scoped.
+        let time = trace.timestamp_us();
+        if let (Some(monitor), Packet::Frame(f)) = (&mut self.monitor, p) {
+            monitor.observe(f, "RX", time);
+        }
         if let (Packet::Frame(f), Some(bank)) = (p, &self.filters)
             && !bank.accepts(f)
         {
             return;
         }
-        let seq = trace.wire(&self.cfg.id, "RX", p, None);
+        let seq = trace.wire_at(&self.cfg.id, "RX", p, None, time);
         if let (Packet::Frame(f), Some(bank)) = (p, &self.filters) {
             for (i, (ch, wanted)) in self.channels.iter_mut().zip(bank.recipients(f)).enumerate() {
                 if wanted {
@@ -229,9 +256,12 @@ impl Bus {
     }
     fn recover(&mut self, trace: &mut Trace) {
         let port = self.port.as_mut().unwrap();
-        let result = port
-            .recover_can(&self.cfg)
-            .and_then(|()| self.filters.as_ref().unwrap().install(port));
+        let result = port.recover_can(&self.cfg).and_then(|()| {
+            self.filters
+                .as_ref()
+                .unwrap()
+                .install(port, self.monitor.is_some())
+        });
         match result {
             Ok(()) => {
                 self.retry_at = None;
@@ -311,7 +341,11 @@ impl Bus {
             self.error = None;
         }
         let id = t.owner.and_then(|i| self.channels[i].request());
-        let frame = trace.wire(&self.cfg.id, "TX", &t.packet, id);
+        let time = trace.timestamp_us();
+        let frame = trace.wire_at(&self.cfg.id, "TX", &t.packet, id, time);
+        if let (Some(monitor), Packet::Frame(f)) = (&mut self.monitor, &t.packet) {
+            monitor.observe(f, "TX", time);
+        }
         // Hardware echoes are consumed by TrackedCan. A passive tap still needs
         // the local half of the conversation, exactly once and only after confirmation.
         if let (Packet::Frame(f), Some(bank)) = (&t.packet, &self.filters) {

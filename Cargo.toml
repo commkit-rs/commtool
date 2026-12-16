@@ -12,7 +12,7 @@ keywords = ["can", "iso-tp", "uds", "diagnostics", "mcp"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource", "dep:windows-sys"]
 
 [dependencies]
 commkit = { path = "../commkit", version = "0.2.0" }
@@ -36,6 +36,7 @@ commkit-hal-peak-can = { path = "../commkit-hal-peak-can", version = "0.2.0" }
 
 [target.'cfg(windows)'.dependencies]
 commkit-hal-j2534 = { path = "../commkit-hal-j2534", version = "0.2.0" }
+windows-sys = { version = "0.61", features = ["Win32_System_Console"], optional = true }
 
 [build-dependencies]
 resvg = { version = "0.45", default-features = false, optional = true }

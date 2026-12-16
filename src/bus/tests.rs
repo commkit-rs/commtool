@@ -17,6 +17,7 @@ struct Driver {
     opens: usize,
     fail_open: bool,
     commits: usize,
+    filters: Vec<CanFilter>,
     aborts: usize,
 }
 type ResultCode<T> = std::result::Result<T, CanError>;
@@ -72,8 +73,11 @@ impl TrackedCan for Link {
     }
 }
 impl CanFilterBackend for Link {
-    fn begin(&mut self) {}
-    fn add(&mut self, _: CanFilter) -> std::result::Result<(), CanFilterError> {
+    fn begin(&mut self) {
+        self.0.borrow_mut().filters.clear();
+    }
+    fn add(&mut self, filter: CanFilter) -> std::result::Result<(), CanFilterError> {
+        self.0.borrow_mut().filters.push(filter);
         Ok(())
     }
     fn commit(&mut self) -> std::result::Result<(), CanFilterError> {
@@ -186,6 +190,39 @@ fn transient_faults_do_not_close_or_replay() {
     assert_eq!(d.borrow().writes, 3);
     assert_eq!(d.borrow().opens, 0);
     assert_eq!(trace.inspect(trace.seq())["event"]["dir"], "TX");
+}
+#[test]
+fn monitor_opens_both_formats_through_recovery_and_only_counts_confirmed_tx() {
+    let (mut bus, driver, mut trace) = bench();
+    let mut ws = Workspace::demo();
+    ws.nodes[0].filters = Some(vec![]);
+    bus.filters = Some(Bank::new(&ws.nodes[0], &ws).unwrap());
+    let all = [CanFilter::all_standard(), CanFilter::all_extended()];
+    bus.set_monitor(true).unwrap();
+    assert_eq!(driver.borrow().filters, all);
+    driver
+        .borrow_mut()
+        .confirmation
+        .push_back(Err(CanError::TransmitFailed));
+    let packet = bus.raw_packet("123", vec![1]).unwrap();
+    bus.queue(packet).unwrap();
+    for _ in 0..3 {
+        bus.poll(&mut trace, &mut 0).unwrap();
+    }
+    let page = bus
+        .monitor
+        .as_mut()
+        .unwrap()
+        .update(&json!({}), trace.timestamp_us())
+        .unwrap();
+    assert_eq!(page["total"], 0);
+    driver.borrow_mut().filters.clear();
+    bus.retry_at = Some(0);
+    bus.poll(&mut trace, &mut 0).unwrap();
+    assert_eq!(driver.borrow().filters, all);
+    bus.set_monitor(false).unwrap();
+    assert_eq!(driver.borrow().filters.len(), 3);
+    assert!(driver.borrow().filters.iter().all(|f| f.mask != 0));
 }
 #[test]
 fn bus_off_reopens_and_restores_filters_without_replaying() {

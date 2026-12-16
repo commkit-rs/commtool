@@ -234,11 +234,36 @@ impl Engine {
             }
             "filters" => {
                 let bus = &self.buses[self.index(id)?];
-                Ok(bus
-                    .filters
-                    .as_ref()
-                    .ok_or("Expected CAN")?
-                    .view(&self.ws, bus.online()))
+                Ok(bus.filters.as_ref().ok_or("Expected CAN")?.view(
+                    &self.ws,
+                    bus.online(),
+                    bus.monitor.is_some(),
+                ))
+            }
+            "monitor_open" | "monitor_close" | "monitor_update" => {
+                let Some(bus) = self
+                    .buses
+                    .iter_mut()
+                    .find(|b| b.cfg.id == id && b.cfg.kind == Kind::Can)
+                else {
+                    return if method == "monitor_open" {
+                        Err("Select a CAN interface".into())
+                    } else {
+                        Ok(Value::Null)
+                    };
+                };
+                if method != "monitor_update" {
+                    bus.set_monitor(method == "monitor_open")?;
+                    return Ok(json!(bus.cfg.name));
+                }
+                let Some(monitor) = &mut bus.monitor else {
+                    return Ok(Value::Null);
+                };
+                let mut page = monitor.update(&a, self.trace.timestamp_us())?;
+                page["name"] = json!(bus.cfg.name);
+                page["connected"] = json!(bus.online());
+                page["recovering"] = json!(bus.recovering());
+                Ok(page)
             }
             "send" => self.send(&a),
             "virtual_receive" => {
