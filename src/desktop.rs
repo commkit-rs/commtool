@@ -206,9 +206,25 @@ fn window_builder() -> Result<WindowBuilder> {
 
 fn webview(window: &Window, document: String, tx: Sender) -> Result<wry::WebView> {
     let id = window.id();
+    // WebView2 otherwise puts its writable profile beside the executable in Program Files.
+    #[cfg(windows)]
+    let mut context = {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let profile = if exe.with_extension("portable").is_file() {
+            None
+        } else {
+            let local = std::env::var_os("LOCALAPPDATA").ok_or("Cannot locate Local AppData")?;
+            Some(Path::new(&local).join("Commtool").join("WebView2"))
+        };
+        wry::WebContext::new(profile)
+    };
+    #[cfg(windows)]
+    let builder = WebViewBuilder::new_with_web_context(&mut context);
+    #[cfg(not(windows))]
+    let builder = WebViewBuilder::new();
     // WebView2 reports NavigateToString as a data URL on Windows.
     let initial = std::cell::Cell::new(true);
-    let builder = WebViewBuilder::new()
+    let builder = builder
         .with_html(document)
         .with_navigation_handler(move |url| {
             (url == "about:blank" || url.starts_with("data:text/html")) && initial.replace(false)

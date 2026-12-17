@@ -6,8 +6,11 @@ AppPublisher=commkit-rs
 AppPublisherURL=https://github.com/commkit-rs/commtool
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\Commtool
+PrivilegesRequired=admin
+DefaultDirName={commonpf64}\Commtool
+SetupIconFile={#AppAssets}\commkit.ico
+WizardSmallImageFile={#AppAssets}\wizard-small.png
+WizardImageFile={#AppAssets}\wizard.png
 UninstallDisplayIcon={app}\commtool.exe
 DisableProgramGroupPage=yes
 WizardStyle=modern
@@ -44,5 +47,5 @@ end;
 
 function NeedsWebView: Boolean;
 begin
-  Result := not (HasWebView(HKLM32) or HasWebView(HKCU));
+  Result := not HasWebView(HKLM32);
 end;

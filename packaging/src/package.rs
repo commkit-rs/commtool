@@ -20,15 +20,15 @@ pub fn build(sh: &Shell, portable_only: bool) -> Result<()> {
 }
 
 fn windows(sh: &Shell, version: &str, portable_only: bool) -> Result<()> {
-    cmd!(
+    let messages = cmd!(
         sh,
-        "cargo build --locked --release --target x86_64-pc-windows-msvc"
+        "cargo build --locked --release --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics"
     )
     .env(
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
         "-C target-feature=+crt-static",
     )
-    .run()?;
+    .read()?;
     let stage = sh.create_temp_dir()?;
     let dir = stage.path();
     sh.copy_file(
@@ -45,6 +45,14 @@ fn windows(sh: &Shell, version: &str, portable_only: bool) -> Result<()> {
         return Ok(());
     }
 
+    // Use the active Cargo build's icon, even when old build directories still exist.
+    let assets = messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["reason"] == "build-script-executed")
+        .filter_map(|msg| msg["out_dir"].as_str().map(PathBuf::from))
+        .find(|out| out.join("commkit.ico").is_file())
+        .context("Missing Commtool installer artwork")?;
     let programs = PathBuf::from(sh.var("ProgramFiles(x86)")?);
     let compiler = programs.join("Inno Setup 6/ISCC.exe");
     let compiler = if compiler.exists() {
@@ -73,7 +81,7 @@ fn windows(sh: &Shell, version: &str, portable_only: bool) -> Result<()> {
     );
     cmd!(
         sh,
-        "{compiler} /DAppVersion={version} packaging/windows/installer.iss"
+        "{compiler} /DAppVersion={version} /DAppAssets={assets} packaging/windows/installer.iss"
     )
     .run()?;
     Ok(())

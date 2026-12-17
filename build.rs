@@ -8,13 +8,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &usvg::Options::default(),
     )?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
-    let render = |size| -> Vec<u8> {
-        let mut pixmap = tiny_skia::Pixmap::new(size, size).unwrap();
-        let scale = size as f32 / tree.size().width();
-        let transform = tiny_skia::Transform::from_scale(scale, scale);
+    let logo = |width, height| {
+        let mut pixmap = tiny_skia::Pixmap::new(width, height).unwrap();
+        let scale = width as f32 / tree.size().width();
+        let top = (height as f32 - scale * tree.size().height()) / 2.0;
+        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(0.0, top);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
-        // Both ICO and Tao expect straight alpha.
         pixmap
+    };
+    let render = |size| -> Vec<u8> {
+        // Both ICO and Tao expect straight alpha.
+        logo(size, size)
             .pixels()
             .iter()
             .flat_map(|pixel| {
@@ -40,6 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let path = out.join("commkit.ico");
         icons.write(fs::File::create(&path)?)?;
+        logo(192, 192).save_png(out.join("wizard-small.png"))?;
+        // Inno Setup's welcome and finish pages use a 164:314 image panel.
+        logo(328, 628).save_png(out.join("wizard.png"))?;
         winresource::WindowsResource::new()
             .set_icon(&path.to_string_lossy())
             .compile()?;
