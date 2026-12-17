@@ -19,16 +19,16 @@ desktop = [
 ]
 
 [dependencies]
-commkit = "0.2.0"
-commkit-hal-desktop = "0.2.0"
-commkit-link-can = "0.2.0"
-commkit-link-uart = "0.2.0"
-commkit-tp-cobs = "0.2.0"
-commkit-tp-iso-15765-2 = "0.2.0"
-commkit-diag-iso-14229-1 = "0.2.0"
-commkit-diag-iso-14230-3 = "0.2.0"
-commkit-diag-sae-j1979 = "0.2.0"
-commkit-term = "0.2.0"
+commkit = "0.3.0"
+commkit-hal-desktop = "0.3.0"
+commkit-link-can = "0.3.0"
+commkit-link-uart = "0.3.0"
+commkit-tp-cobs = "0.3.0"
+commkit-tp-iso-15765-2 = "0.3.0"
+commkit-diag-iso-14229-1 = "0.3.0"
+commkit-diag-iso-14230-3 = "0.3.0"
+commkit-diag-sae-j1979 = "0.3.0"
+commkit-term = "0.3.0"
 unicode-width = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -46,10 +46,10 @@ open = { version = "5", optional = true }
 
 # peak-can-sys 0.2 uses C calling conventions that crash with 32-bit PCAN-Basic.
 [target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
-commkit-hal-peak-can = "0.2.0"
+commkit-hal-peak-can = "0.3.0"
 
 [target.'cfg(windows)'.dependencies]
-commkit-hal-j2534 = "0.2.0"
+commkit-hal-j2534 = "0.3.0"
 widestring = "1"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"], optional = true }
 
