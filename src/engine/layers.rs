@@ -9,6 +9,7 @@ fn settings(kind: Kind) -> &'static [&'static str] {
         Kind::Uart => &["device", "interface", "rate"],
         Kind::Iso => &["parent", "tx", "rx", "fd"],
         Kind::Cobs => &["parent"],
+        Kind::Obd => &["parent", "no_response_timeout_ms", "timeout_ms"],
         Kind::Uds | Kind::Kwp => &[
             "parent",
             "no_response_timeout_ms",
@@ -31,10 +32,7 @@ impl Engine {
     pub(super) fn layer_status(&self, id: &str) -> Result<Value> {
         let layer = self.ws.get(id)?;
         let bus = &self.buses[self.index(id)?];
-        let channel = bus
-            .channels
-            .iter()
-            .find(|ch| ch.layer.id == id || ch.diag.as_ref().is_some_and(|d| d.id == id));
+        let channel = bus.channels.iter().find(|ch| ch.contains(id));
         let mut config = json!(layer);
         config.as_object_mut().unwrap().retain(|k, _| {
             matches!(k.as_str(), "id" | "name" | "type" | "passive")
@@ -45,7 +43,7 @@ impl Engine {
             "children":self.ws.children(id).map(|n|&n.id).collect::<Vec<_>>(),
             "connected":bus.online(),"recovering":bus.recovering(),"error":bus.error,
             "effective_passive":self.ws.active(id).is_err(),
-            "channel":channel.map(|c|c.status(self.trace.now())), "latest":self.trace.seq()
+            "channel":channel.map(|c|c.status(self.trace.now(),id)), "latest":self.trace.seq()
         }))
     }
 
@@ -103,7 +101,7 @@ impl Engine {
         let expected = match layer.kind {
             Kind::Can | Kind::Uart => "interface_configure",
             Kind::Iso | Kind::Cobs => "transport_configure",
-            Kind::Uds | Kind::Kwp => "diagnostic_configure",
+            Kind::Uds | Kind::Kwp | Kind::Obd => "diagnostic_configure",
         };
         if method != expected || args.get("type").is_some_and(|t| *t != json!(layer.kind)) {
             return Err(format!(

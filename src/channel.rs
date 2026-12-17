@@ -52,9 +52,15 @@ struct PendingSend {
     exchange: Option<Exchange>,
 }
 
+pub struct Diagnostic {
+    pub layer: Layer,
+    pub timer: Option<u64>,
+    pub results: VecDeque<Value>,
+}
+
 pub struct Channel {
     pub layer: Layer,
-    pub diag: Option<Layer>,
+    pub diagnostics: Vec<Diagnostic>,
     pub passive: bool,
     framing: Framing,
     virtual_bus: bool,
@@ -64,12 +70,10 @@ pub struct Channel {
     rx_frames: Vec<u64>,
     outstanding: Option<Exchange>,
     deferred: Option<PendingSend>,
-    pub timer: Option<u64>,
-    pub results: VecDeque<Value>,
     responses: VecDeque<(u64, Vec<u8>)>,
 }
 impl Channel {
-    pub fn new(bus: &Layer, layer: Layer, diag: Option<Layer>) -> Result<Self> {
+    pub fn new(bus: &Layer, layer: Layer, diagnostics: Vec<Layer>) -> Result<Self> {
         let passive = bus.passive || layer.passive;
         let virtual_bus = bus.device.starts_with("virtual-");
         let framing = if layer.kind == Kind::Iso {
@@ -89,7 +93,14 @@ impl Channel {
         };
         Ok(Self {
             layer,
-            diag,
+            diagnostics: diagnostics
+                .into_iter()
+                .map(|layer| Diagnostic {
+                    layer,
+                    timer: None,
+                    results: VecDeque::new(),
+                })
+                .collect(),
             passive,
             framing,
             virtual_bus,
@@ -99,10 +110,42 @@ impl Channel {
             rx_frames: vec![],
             outstanding: None,
             deferred: None,
-            timer: None,
-            results: VecDeque::new(),
             responses: VecDeque::new(),
         })
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.layer.id == id || self.diagnostics.iter().any(|d| d.layer.id == id)
+    }
+    pub fn same_config(&self, other: &Self) -> bool {
+        self.layer == other.layer
+            && self
+                .diagnostics
+                .iter()
+                .map(|d| &d.layer)
+                .eq(other.diagnostics.iter().map(|d| &d.layer))
+    }
+    pub fn diagnostic(&mut self, id: &str) -> Result<&mut Diagnostic> {
+        self.diagnostics
+            .iter_mut()
+            .find(|d| d.layer.id == id)
+            .ok_or_else(|| "Select a diagnostic layer".into())
+    }
+    // Keep the decoder and existing peers when another child is added or removed.
+    pub fn reuse(&mut self, previous: &mut Self) {
+        for d in &mut self.diagnostics {
+            if let Some(old) = previous
+                .diagnostics
+                .iter_mut()
+                .find(|old| old.layer == d.layer)
+            {
+                std::mem::swap(d, old);
+            }
+        }
+        std::mem::swap(&mut self.diagnostics, &mut previous.diagnostics);
+        std::mem::swap(self, previous);
+    }
+    fn owner(&self) -> Option<&str> {
+        self.outstanding.as_ref().map(|ex| ex.layer.as_str())
     }
     fn in_flight(&self) -> bool {
         self.tx.is_some() || self.outstanding.is_some()
@@ -117,13 +160,13 @@ impl Channel {
     pub fn request(&self) -> Option<u64> {
         self.outstanding.as_ref().map(|x| x.id)
     }
-    pub fn waiting(&self, id: u64) -> bool {
-        self.request() == Some(id)
+    pub fn waiting(&self, layer: &str, id: u64) -> bool {
+        self.request() == Some(id) && self.owner() == Some(layer)
             || self
                 .deferred
                 .as_ref()
                 .and_then(|send| send.exchange.as_ref())
-                .is_some_and(|ex| ex.id == id)
+                .is_some_and(|ex| ex.id == id && ex.layer == layer)
     }
     pub fn tx_timeout(&self) -> u64 {
         match &self.framing {
@@ -160,16 +203,37 @@ impl Channel {
             self.record_result(ex, "transport_error", &[], Some(&note), trace);
         }
     }
-    pub fn status(&self, now: u64) -> Value {
+    pub fn status(&self, now: u64, selected: &str) -> Value {
+        let diagnostics:Vec<_>=self.diagnostics.iter().map(|d| json!({
+            "id":d.layer.id,
+            "request":self.outstanding.as_ref().filter(|x|x.layer==d.layer.id).map(|x|x.id),
+            "queued":self.deferred.as_ref().and_then(|s|s.exchange.as_ref()).is_some_and(|x|x.layer==d.layer.id),
+            "last":d.results.back(),
+            "remaining_ms":d.timer.map(|t|t.saturating_sub(now)/1000)
+        })).collect();
+        let child = diagnostics
+            .iter()
+            .find(|d| d["id"] == selected)
+            .or_else(|| diagnostics.first().filter(|_| diagnostics.len() == 1))
+            .unwrap_or(&Value::Null);
+        let transport = selected == self.layer.id;
         json!({
-            "id": self.layer.id, "diag": self.diag.as_ref().map(|d| &d.id),
-            "busy": self.busy(), "can_send": self.can_send(), "queued": self.deferred.is_some(),
-            "request": self.request(), "last": self.results.back(),
-            "remaining_ms": self.timer.map(|t| t.saturating_sub(now)/1000)
+            "id":self.layer.id,"diag":child["id"],"diagnostics":diagnostics,
+            "busy":self.busy(),"can_send":self.can_send(),
+            "queued":if transport {self.deferred.is_some()} else {child["queued"]==true},
+            "request":if transport {self.request()} else {child["request"].as_u64()},
+            "last":child["last"],"remaining_ms":child["remaining_ms"]
         })
     }
     pub fn start(&mut self, data: Vec<u8>, exchange: Option<Exchange>) -> Result<()> {
-        if self.passive || exchange.is_some() && self.diag.as_ref().is_none_or(|d| d.passive) {
+        if self.passive
+            || exchange.as_ref().is_some_and(|ex| {
+                !self
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.layer.id == ex.layer && !d.layer.passive)
+            })
+        {
             return Err("Passive endpoint".into());
         }
         if !self.can_send() {
@@ -209,16 +273,17 @@ impl Channel {
         error: Option<&str>,
         trace: &mut Trace,
     ) {
+        let child = self.diagnostic(&ex.layer).expect("request owner");
         let mut result = ex.result(status, reply);
         if let Some(reason) = error {
             result["error"] = json!(reason);
             if ex.periodic {
-                self.timer = None;
+                child.timer = None;
             }
         }
         if !matches!(status, "positive" | "negative" | "suppressed") {
             trace.record(
-                &self.diag.as_ref().unwrap().id,
+                &ex.layer,
                 "ERR",
                 reply,
                 &[],
@@ -226,9 +291,9 @@ impl Channel {
                 Some(ex.id),
             );
         }
-        self.results.push_back(result);
-        if self.results.len() > 64 {
-            self.results.pop_front();
+        child.results.push_back(result);
+        if child.results.len() > 64 {
+            child.results.pop_front();
         }
     }
     fn complete_tx(&mut self, result: Result<u64>) {
@@ -250,21 +315,35 @@ impl Channel {
         if self.outstanding.is_none() {
             self.complete_tx(Ok(seq));
         }
-        if let Some(diag) = &self.diag {
-            let note = if self.outstanding.as_ref().is_some_and(|x| x.periodic) {
+        let mut protocol = self.diagnostics.first().map(|d| d.layer.kind);
+        for child in &self.diagnostics {
+            let diag = &child.layer;
+            let ex = self.outstanding.as_mut().filter(|ex| ex.layer == diag.id);
+            let note = if ex.as_ref().is_some_and(|e| e.periodic) {
                 "Periodic"
             } else {
                 ""
             };
-            trace.record(&diag.id, "TX", &data, &self.tx_frames, note, self.request());
-            if let Some(ex) = &mut self.outstanding {
-                ex.transmitted(trace.now(), diag)
+            trace.record(
+                &diag.id,
+                "TX",
+                &data,
+                &self.tx_frames,
+                note,
+                ex.as_ref().map(|e| e.id),
+            );
+            if let Some(ex) = ex {
+                protocol = Some(diag.kind);
+                ex.transmitted(trace.now(), diag);
             }
         }
         self.tx_frames.clear();
         if self.virtual_bus {
             let now = trace.now();
-            if self.diag.as_ref().is_some_and(|d| d.kind == Kind::Kwp) {
+            if protocol == Some(Kind::Obd) {
+                self.responses
+                    .push_back((now + 5000, crate::obd::virtual_reply(&data)));
+            } else if protocol == Some(Kind::Kwp) {
                 if let Some(reply) = kwp_reply(&data) {
                     self.responses.push_back((now + 5000, reply));
                 }
@@ -283,25 +362,27 @@ impl Channel {
     ) {
         let note = if reverse { "Observed request" } else { "" };
         trace.record(&self.layer.id, dir, data, frames, note, self.request());
-        if let Some(diag) = &self.diag {
-            let result = if reverse {
-                None
-            } else {
-                self.outstanding.as_mut().and_then(|ex| ex.accept(data))
-            };
+        // Match once on the shared transport. Other clients only observe the bytes.
+        let result = if reverse {
+            None
+        } else {
+            self.outstanding.as_mut().and_then(|ex| ex.accept(data))
+        };
+        for child in &self.diagnostics {
+            let matched = result.filter(|_| self.owner() == Some(&child.layer.id));
             trace.record(
-                &diag.id,
+                &child.layer.id,
                 dir,
                 data,
                 frames,
-                result.unwrap_or(note),
-                result.and(self.request()),
+                matched.unwrap_or(note),
+                matched.and(self.request()),
             );
-            if let Some(s) = result
-                && s != "pending"
-            {
-                self.finish(s, data, trace)
-            }
+        }
+        if let Some(status) = result
+            && status != "pending"
+        {
+            self.finish(status, data, trace);
         }
     }
     pub fn poll(&mut self, at: Instant, trace: &mut Trace, next_request: &mut u64) {
@@ -338,12 +419,17 @@ impl Channel {
                 Ok(()) => self.outstanding = send.exchange,
                 Err(reason) => self.fail_deferred(send.exchange, &reason, trace),
             }
-        } else if self.timer.is_some_and(|v| v <= now) {
-            let d = self.diag.as_ref().unwrap();
-            self.timer = Some(now + u64::from(d.interval) * 1000);
+        } else if let Some(child) = self
+            .diagnostics
+            .iter_mut()
+            .filter(|d| d.timer.is_some_and(|t| t <= now))
+            .min_by_key(|d| d.timer)
+        {
+            let d = &child.layer;
+            child.timer = Some(now + u64::from(d.interval) * 1000);
             *next_request += 1;
             let data = bytes(&d.message).expect("validated timer");
-            if let Err(e) = Exchange::new(d.kind, *next_request, data.clone(), false, true)
+            if let Err(e) = Exchange::new(d, *next_request, data.clone(), false, true)
                 .and_then(|ex| self.start(data, Some(ex)))
             {
                 trace.error(&self.layer.id, &e)

@@ -83,7 +83,7 @@ with session("bench") as call:
     call("interface_connect", layer="bus")
 ```
 
-Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. UART accepts one COBS channel. Each transport accepts one diagnostic client. UDS works with both transports. KWP2000 requires ISO-TP.
+Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. UART accepts one COBS channel with one UDS client. An ISO-TP channel can have multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot. Tester present is available on UDS and KWP2000.
 
 - `layer_status` shows settings, connectivity, effective passive mode, and the latest trace cursor.
 - `layer_remove` removes one layer. Set `cascade` to remove its descendants and clean up loggers.
@@ -95,12 +95,22 @@ Calls with an existing layer ID patch its settings. Physical changes require a r
 | --- | --- |
 | `send` | Send hex `data` on any active layer. Include `can_id` on CAN. Defaults to queueing. Set `wait_ms` for confirmation. |
 | `receive` | Wait for one RX event on a layer. Pass the send result's `after` to include fast replies. Without a cursor, only new traffic counts. Filter by `dir`, `prefix`, or `can_id`. |
-| `services`, `encode` | Set `protocol` to UDS or KWP2000 and `service` to two hex digits. Inspect field definitions and validate ordered hex fields offline. Use an empty string for an omitted optional field. |
+| `services`, `encode` | Set `protocol` to UDS, KWP2000 or OBD-II and `service` to two hex digits. Inspect fields and validate ordered hex values offline. OBD-II modes include a list of known parameters. |
+| `obd_decode` | Decode an OBD-II payload offline, e.g. `data="41 0C 1A F8"`. Omit ISO-TP headers and padding. |
 | `diagnostic_request` | Send raw `data` or `service` plus `fields`. Returns a matched reply, including `nrc` for a negative response. |
 | `request_result` | Continue waiting on the original `layer` and `request` when status is `waiting`. |
 | `tester_present` | Set `enabled` to start or stop the diagnostic layer's periodic message. Configure `message`, `interval`, `no_response_timeout_ms`, and `timeout_ms` with `diagnostic_configure`. |
 | `trace_read`, `trace_inspect` | Filter by `layers`, direction, CAN ID, prefix, or request. Page with `cursor` as `after`, check `lost`, and inspect a `seq` for backing frames. |
 | `can_monitor` | Set `action` to `open`, `read`, `pause`, `play`, `learn`, `stop`, `clear` or `close`. Each connection has independent monitor state. |
 | `virtual_receive` | Inject a frame or UART bytes on a connected virtual interface. |
+
+OBD-II replies and trace events include a `decoded` object. For example, on the virtual channel above, read engine speed in rpm with
+
+```python
+with session("bench") as call:
+    call("diagnostic_configure", layer="obd", type="OBD-II", parent="tp")
+    reply = call("diagnostic_request", layer="obd", data="01 0C")
+    print(reply["decoded"]["parameters"][0]["value"])
+```
 
 A positive `wait_ms` waits for TX confirmation on interfaces and transports, or a matched outcome on diagnostics. A confirmed send includes its trace `seq`. An `unconfirmed` send may still transmit. Cancelling an MCP wait or reaching its deadline stops waiting and never retries the transmission. Disconnecting the interface cancels pending work.

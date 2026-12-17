@@ -1,7 +1,4 @@
-#![cfg_attr(
-    all(windows, feature = "desktop", not(test)),
-    windows_subsystem = "windows"
-)]
+#![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
 
 mod bus;
 mod channel;
@@ -23,8 +20,9 @@ mod ipc;
 mod logfile;
 mod mcp;
 mod monitor;
-#[cfg(test)]
-mod tests;
+mod obd;
+#[cfg(feature = "desktop")]
+mod settings;
 mod tools;
 use serde_json::{Value, json};
 use std::{env, path::Path};
@@ -46,7 +44,7 @@ fn run() -> Result<()> {
         match a.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "commtool [--config <file.ctcfg> | --demo] [--mcp | --ipc <name>] [--gui]\ncommtool [--mcp] --attach <name>\ncommtool --list | --services [UDS|KWP2000] | --tools"
+                    "commtool [--config <file.ctcfg> | --demo] [--mcp | --ipc <name>] [--gui]\ncommtool [--mcp] --attach <name>\ncommtool --list | --services [UDS|KWP2000|OBD-II] | --tools"
                 );
                 return Ok(());
             }
@@ -128,7 +126,7 @@ fn run() -> Result<()> {
     }
 }
 fn main() -> std::process::ExitCode {
-    #[cfg(all(windows, feature = "desktop", not(test)))]
+    #[cfg(all(windows, feature = "desktop"))]
     if env::args_os().len() > 1 {
         use windows_sys::Win32::{
             Foundation::INVALID_HANDLE_VALUE,

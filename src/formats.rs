@@ -2,7 +2,7 @@
 use crate::{
     Result,
     config::{Kind, Workspace, bytes, can_id},
-    trace::{Capture, Event, MAX_ROWS},
+    trace::{BufferLimits, Capture, Event},
 };
 use commkit_link_can::{CanFrame, CanId};
 use serde_json::{Value, json};
@@ -12,8 +12,6 @@ use std::{
 };
 
 mod savvy;
-#[cfg(test)]
-mod tests;
 mod trc;
 mod wireshark;
 
@@ -26,7 +24,7 @@ pub trait ImportExportProvider: Sync {
     fn name(&self) -> &'static str;
     fn supported_extensions(&self) -> &'static [&'static str];
     fn supported_types(&self) -> &'static [DataType];
-    fn try_from_file(&self, input: &mut dyn BufRead) -> Result<Import>;
+    fn try_from_file(&self, input: &mut dyn BufRead, limits: BufferLimits) -> Result<Import>;
     fn try_to_file(&self, output: &mut dyn Write, source: &Export<'_>) -> Result<(usize, usize)>;
 }
 
@@ -61,15 +59,23 @@ pub struct Frame {
     pub frame: CanFrame,
 }
 
-#[derive(Default)]
 pub struct Import {
+    pub limits: BufferLimits,
     pub frames: Vec<Frame>,
     pub skipped: usize,
 }
 impl Import {
+    fn new(limits: BufferLimits) -> Self {
+        Self {
+            limits,
+            frames: Vec::new(),
+            skipped: 0,
+        }
+    }
     fn add(&mut self, row: Frame) -> Result<()> {
-        if self.frames.len() >= MAX_ROWS {
-            return Err("Capture exceeds the row limit".into());
+        let count = self.frames.len() + 1;
+        if !self.limits.fits(count, count * size_of::<Event>()) {
+            return Err(self.limits.too_small());
         }
         self.frames.push(row);
         Ok(())

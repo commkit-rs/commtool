@@ -483,6 +483,9 @@
   padding: 0 2px;
   width: 20px;
 }
+#ctdesk .log td.gutter {
+  cursor: pointer;
+}
 #ctdesk .log .ascii {
   font-family: Consolas, 'Cascadia Mono', monospace;
   white-space: pre;
@@ -806,6 +809,16 @@ body {
 #ctdesk .toolbar,
 #ctdesk .foot {
   flex-shrink: 0;
+}
+#ctdesk #ctclear {
+  display: flex;
+}
+#ctdesk #ctclear button {
+  height: 18px;
+  width: 20px;
+}
+#ctdesk [data-do="clear-buffer"]:hover {
+  color: var(--warn);
 }
 #ctdesk #logo {
   display: flex;

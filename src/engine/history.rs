@@ -1,6 +1,6 @@
-//! Backfill newly attached passive layers using the same decoders as live RX.
-//! Staging keeps failed edits from changing the trace, subscriptions or ports.
-use super::{Bus, Engine, Kind, Result, Trace, bytes};
+//! Decode retained frames on disposable receive-only channels. No decoder state,
+//! flow-control packets, timers or partial messages reach the live channels.
+use super::{Bus, Channel, Engine, Kind, Result, Trace, bytes};
 use crate::{
     config::{can_id, id_text},
     io::Packet,
@@ -9,84 +9,113 @@ use commkit::Instant;
 use commkit_link_can::CanFrame;
 
 impl Engine {
-    pub(super) fn backfill(&self, next: &mut [Bus]) -> Result<Trace> {
-        let mut output = Trace::new();
+    pub(super) fn backfill(&self, next: &[Bus]) -> Result<Trace> {
+        let mut output = Trace::with_limits(self.trace.limits);
         if self.trace.capture.len() == 0 {
             return Ok(output);
         }
         for bus in next {
-            for channel in &mut bus.channels {
-                if channel.layer.kind != Kind::Iso || !channel.passive {
-                    continue;
-                }
+            for channel in &bus.channels {
                 let parent = &bus.cfg.id;
                 let layer = &channel.layer;
-                let previous = self.ws.nodes.iter().find(|n| n.id == layer.id);
-                if previous.is_some_and(|n| n.parent == *parent) {
-                    // A diagnostic view of an existing channel needs no second ISO-TP pass.
-                    if let Some(diag) = &channel.diag
-                        && !self
-                            .ws
-                            .nodes
-                            .iter()
-                            .any(|n| n.id == diag.id && n.parent == layer.id)
-                    {
-                        for msg in self
-                            .trace
-                            .capture
-                            .iter()
-                            .filter(|e| e.id == layer.id && !e.frames.is_empty())
+                let existed = |id: &str, parent: &str| {
+                    self.ws
+                        .nodes
+                        .iter()
+                        .any(|n| n.id == id && n.parent == parent)
+                };
+                if existed(&layer.id, parent) {
+                    for diag in &channel.diagnostics {
+                        if existed(&diag.layer.id, &layer.id) {
+                            continue;
+                        }
+                        for msg in
+                            self.trace.capture.iter().filter(|e| {
+                                e.id == layer.id && matches!(e.dir.as_str(), "TX" | "RX")
+                            })
                         {
                             let mut copy = msg.clone();
-                            copy.id = diag.id.clone();
+                            copy.id = diag.layer.id.clone();
                             copy.seq = output.seq() + 1;
+                            copy.request = None;
                             output.push(copy);
+                            self.trace.check_append(&output)?;
                         }
                     }
                     continue;
                 }
-                let tx = id_text(can_id(&layer.tx)?);
-                let rx = id_text(can_id(&layer.rx)?);
-                let fd = layer.fd;
-                let now = self.trace.now();
-                let epoch = self.trace.timestamp_us() - now;
-                let live = self.buses.iter().any(|b| b.cfg.id == *parent && b.online());
-                let mut ignored = 0;
-                for row in self.trace.capture.iter().filter(|e| {
-                    e.id == *parent && !e.rtr && e.fd == fd && (e.can == tx || e.can == rx)
-                }) {
-                    let ticks = if live {
-                        row.time.saturating_sub(epoch)
-                    } else {
-                        row.time
-                    };
-                    output.playback_at(ticks, row.time);
-                    channel.poll(Instant::from_ticks(ticks), &mut output, &mut ignored);
-                    let frame = CanFrame::new(
-                        can_id(&row.can)?,
-                        row.fd,
-                        row.brs,
-                        false,
-                        &bytes(&row.data)?,
+                let mut observer = layer.clone();
+                observer.passive = true;
+                let decoder = || {
+                    Channel::new(
+                        &bus.cfg,
+                        observer.clone(),
+                        channel
+                            .diagnostics
+                            .iter()
+                            .map(|d| d.layer.clone())
+                            .collect(),
                     )
-                    .map_err(|e| format!("Invalid CAN frame at row {}: {e:?}", row.seq))?;
+                };
+                let mut rx = decoder()?;
+                // Serial streams can interleave fragments in opposite directions.
+                let mut serial_tx = (layer.kind == Kind::Cobs).then(decoder).transpose()?;
+                let route = if layer.kind == Kind::Iso {
+                    Some((id_text(can_id(&layer.tx)?), id_text(can_id(&layer.rx)?)))
+                } else {
+                    None
+                };
+                let mut ignored = 0;
+                for row in self
+                    .trace
+                    .capture
+                    .iter()
+                    .filter(|e| e.id == *parent && matches!(e.dir.as_str(), "TX" | "RX"))
+                {
                     let dir = if row.dir == "TX" { "TX" } else { "RX" };
-                    channel.inbound(&Packet::Frame(frame), row.seq, dir, &mut output);
+                    let (observer, packet) = if let Some((tx, reply)) = &route {
+                        if row.rtr || row.fd != layer.fd || (&row.can != tx && &row.can != reply) {
+                            continue;
+                        }
+                        let frame = CanFrame::new(
+                            can_id(&row.can)?,
+                            row.fd,
+                            row.brs,
+                            false,
+                            &bytes(&row.data)?,
+                        )
+                        .map_err(|e| format!("Invalid CAN frame at row {}: {e:?}", row.seq))?;
+                        (&mut rx, Packet::Frame(frame))
+                    } else {
+                        let stream = if dir == "TX" {
+                            serial_tx.as_mut().unwrap()
+                        } else {
+                            &mut rx
+                        };
+                        (stream, Packet::Bytes(bytes(&row.data)?))
+                    };
+                    output.playback_at(row.time, row.time);
+                    observer.poll(Instant::from_ticks(row.time), &mut output, &mut ignored);
+                    observer.inbound(&packet, row.seq, dir, &mut output);
+                    self.trace.check_append(&output)?;
                 }
             }
         }
-        self.trace.check_append(&output)?;
         Ok(output)
     }
 }
 
 #[cfg(feature = "desktop")]
 impl super::Client {
+    pub fn buffer_limits(&self) -> Result<crate::trace::BufferLimits> {
+        self.execute(|e| Ok(e.trace.limits))
+    }
     pub fn import(
         &self,
         revision: u64,
         file: &str,
         import: crate::formats::Import,
+        offer_clear: impl FnOnce() -> bool,
     ) -> Result<serde_json::Value> {
         use crate::config::{Layer, Workspace};
         use serde_json::json;
@@ -139,7 +168,7 @@ impl super::Client {
         }
         let selected = ids.values().next().ok_or("No CAN frames")?.clone();
         let rows = import.frames.len();
-        let mut staged = Trace::new();
+        let mut staged = Trace::with_limits(import.limits);
         for row in import.frames {
             staged.wire_at(
                 &ids[&row.bus],
@@ -148,19 +177,42 @@ impl super::Client {
                 None,
                 row.time,
             );
-        }
-        self.execute(move |e| {
-            if e.revision != revision {
-                return Err("Workspace changed, retry import".into());
+            if staged.capture.lost != 0 {
+                return Err(staged.limits.too_small());
             }
-            e.trace.check_append(&staged)?;
-            e.configure(ws, false)?;
-            e.trace.append(staged);
-            let mut state = e.state(None);
-            state["imported"] = json!(selected);
-            state["rows"] = json!(rows);
-            state["skipped"] = json!(import.skipped);
-            Ok(state)
-        })
+        }
+        // Validate and commit on the worker. If only the existing capture is
+        // in the way, keep the parsed file while the user decides off-thread.
+        let commit = |ws: Workspace, staged: Trace, clear: bool| {
+            let selected = selected.clone();
+            self.execute(move |e| {
+                if e.revision != revision {
+                    return Err("Workspace changed, retry import".into());
+                }
+                if !staged.fits(e.trace.limits) {
+                    return Err(e.trace.limits.too_small());
+                }
+                if !clear && e.trace.check_append(&staged).is_err() {
+                    return Ok(Err((ws, staged)));
+                }
+                e.configure(ws, false)?;
+                if clear {
+                    e.trace.clear();
+                }
+                e.trace.append(staged);
+                let mut state = e.state(None);
+                state["imported"] = json!(selected);
+                state["rows"] = json!(rows);
+                state["skipped"] = json!(import.skipped);
+                Ok(Ok(state))
+            })
+        };
+        match commit(ws, staged, false)? {
+            Ok(state) => Ok(state),
+            Err((ws, staged)) if offer_clear() => {
+                commit(ws, staged, true)?.map_err(|_| "Buffer full".into())
+            }
+            Err(_) => Ok(serde_json::Value::Null),
+        }
     }
 }

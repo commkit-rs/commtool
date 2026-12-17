@@ -23,6 +23,7 @@ commkit-tp-cobs = { path = "../commkit-tp-cobs", version = "0.2.0" }
 commkit-tp-iso-15765-2 = { path = "../commkit-tp-iso-15765-2", version = "0.2.0" }
 commkit-diag-iso-14229-1 = { path = "../commkit-diag-iso-14229-1", version = "0.2.0" }
 commkit-diag-iso-14230-3 = { path = "../commkit-diag-iso-14230-3", version = "0.2.0" }
+commkit-diag-sae-j1979 = { path = "../commkit-diag-sae-j1979", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 interprocess = { version = "2.4", features = ["tokio"] }

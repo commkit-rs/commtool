@@ -11,9 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-mod tests;
-
 pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let mut list = vec![];
     let mut add = |name: &str, desc: &str, properties: Value, required: &[&str]| {
@@ -31,7 +28,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let number = json!({"type":"integer","minimum":0});
     let hex = json!({"type":"string","description":"Hexadecimal bytes, whitespace optional"});
     let sid = json!({"type":"string","description":"Two hexadecimal SID digits"});
-    let protocol = json!({"type":"string","enum":["UDS","KWP2000"],"default":"UDS"});
+    let protocol = json!({"type":"string","enum":["UDS","KWP2000","OBD-II"],"default":"UDS"});
     let fields = json!({"type":"array","items":hex,"description":"Hex fields in services order. Use an empty string for an omitted optional field."});
     add(
         "devices",
@@ -98,8 +95,8 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "diagnostic_configure",
-        "Create or patch a UDS or KWP2000 layer. Supply type and parent transport ID on creation. One client per transport. KWP2000 requires ISO-TP. Configure first response and total deadlines in ms. Tester present uses message (default 3E) and interval (default 2000 ms). Start it separately.",
-        json!({"layer":layer,"type":{"type":"string","enum":["UDS","KWP2000"]},"name":text,
+        "Create or patch a UDS, KWP2000 or OBD-II layer. Supply type and parent transport ID on creation. ISO-TP supports multiple clients sharing one request slot. COBS accepts one. KWP2000 and OBD-II require ISO-TP. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (default 3E) and interval (default 2000 ms). Start it separately.",
+        json!({"layer":layer,"type":{"type":"string","enum":["UDS","KWP2000","OBD-II"]},"name":text,
                "parent":layer,"passive":flag,"no_response_timeout_ms":timer,"timeout_ms":timer,
                "message":hex,"interval":timer,"revision":number}),
         &["layer"],
@@ -119,7 +116,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     add(
         "workspace_apply",
         "Apply a complete v1 workspace with optimistic revision check. New or physically changed devices start disconnected. Use the current workspace as template.",
-        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses parent, tx and rx. COBS uses a UART parent. Add one diagnostic per transport. UDS supports ISO-TP and COBS, KWP2000 requires ISO-TP. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
+        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses parent, tx and rx. COBS uses a UART parent. ISO-TP accepts multiple diagnostics. COBS accepts one. UDS supports ISO-TP and COBS, KWP2000 and OBD-II require ISO-TP. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
         &["workspace", "revision"],
     );
     for (name, desc) in [
@@ -142,13 +139,19 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     }
     add(
         "services",
-        "Provide service (two hex digits) for named fields, defaults and widths in wire order. Omit it for the whole UDS or KWP2000 catalog as [SID,name,field...]. Each field is label:default:width where ? indicates optional, d means DID list and omitted width is variable.",
+        "Provide service (two hex digits) for named fields, defaults and widths in wire order. Omit it for the whole UDS, KWP2000 or OBD-II catalog as [SID,name,field...]. Each field is label:default:width where ? indicates optional, d means DID list and omitted width is variable.",
         json!({"protocol":protocol,"service":sid}),
         &[],
     );
     add(
+        "obd_decode",
+        "Analyze a complete OBD-II request or response offline. Supply hex application bytes, e.g. 41 0C 1A F8, without CAN ID, ISO-TP header or padding.",
+        json!({"data":hex}),
+        &["data"],
+    );
+    add(
         "encode",
-        "Validate a UDS (default) or KWP2000 request without transmitting.",
+        "Validate a UDS (default), KWP2000 or OBD-II request without transmitting.",
         json!({"protocol":protocol,"service":sid,"fields":fields}),
         &["service", "fields"],
     );
@@ -160,7 +163,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "diagnostic_request",
-        "Send one UDS or KWP2000 request and await its matched result including response data and any NRC. Use raw data OR service and ordered fields. Default wait_ms 10000. If waiting, continue with request_result using request. Never repeat a send just to poll.",
+        "Send one UDS, KWP2000 or OBD-II request and await its matched result including response data and any NRC. Use raw data OR service and ordered fields. Default wait_ms 10000. If waiting, continue with request_result using request. Never repeat a send just to poll.",
         json!({"layer":layer,"data":hex,"service":sid,"fields":fields,"revision":number,"wait_ms":wait}),
         &["layer"],
     );

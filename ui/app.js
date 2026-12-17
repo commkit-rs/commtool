@@ -28,7 +28,8 @@ const opt = (key, label, current) =>
   '<option value="' + esc(key) + '" ' + (key === current ? 'selected' : '') + '>' + esc(label) + '</option>';
 const num = 'type="number" min="1" max="3600000" step="1"';
 const catalogs = {};
-const isDiagnostic = (n) => n?.type === 'UDS' || n?.type === 'KWP2000';
+const protocols = ['UDS', 'KWP2000', 'OBD-II'];
+const isDiagnostic = (n) => protocols.includes(n?.type);
 let ws = { name: '', nodes: [], logs: [] },
   live = [],
   revision = -1,
@@ -70,14 +71,21 @@ function address(s) {
 const len = (h) => (h ? h.split(' ').length : 0),
   byte = (n) => n.toString(16).toUpperCase().padStart(2, '0');
 const node = (id) => ws.nodes.find((n) => n.id === id);
-const allTraffic = { id: '#all', name: 'All traffic', sources: [] };
+const allTraffic = { id: '#all', name: 'All Sessions', sources: [] };
+const clearButton = act('clear-buffer', icon('remove'), 'plain ico',
+  'title="Clear master buffer across all sessions" aria-label="Clear master buffer"');
+q('clear').innerHTML = clearButton;
 const selected = () =>
   selection === allTraffic.id
     ? allTraffic
     : node(selection) || ws.logs.find((l) => l.id === selection) || { name: 'Workspace', sources: [] };
 const root = (n) => (n?.parent ? root(node(n.parent)) : n);
 const connection = (n) => live.find((b) => b.id === root(n)?.id);
-const channel = (n) => connection(n)?.channels.find((c) => c.id === n.id || c.diag === n.id);
+function channel(n) {
+  const ch = connection(n)?.channels.find((c) => c.id === (isDiagnostic(n) ? n.parent : n.id));
+  if (!ch || !isDiagnostic(n)) return ch;
+  return { ...ch, ...ch.diagnostics.find((d) => d.id === n.id) };
+}
 const active = (n) => connection(n)?.connected && !connection(n).recovering && !passive(n);
 function passive(n) {
   return !n || n.sources ? null : n.passive ? n : n.parent ? passive(node(n.parent)) : null;
@@ -218,6 +226,12 @@ async function changeFile(action, extension) {
         ? 'Virtual devices connected'
         : (action === 'save' ? 'Saved ' : 'Loaded ') + (v.file || ws.name + '.ctcfg'),
     );
+  } catch (error) {
+    if (!['import_capture', 'load_log', 'load'].includes(action)) throw error;
+    status('Load failed', true);
+    dialog('load-error', action === 'load' ? 'Could not load configuration' : 'Could not load log',
+      '<div>' + esc(error.message) + '</div>' +
+      (action === 'load' ? '' : act('settings', 'Settings…')));
   } finally {
     fileBusy = false;
   }
@@ -238,6 +252,20 @@ let retained = 0,
   pageSeq = 0;
 let fetching = false,
   scheduled = false;
+// Replacing the table between pointerdown and click loses the click. Keep
+// the current page in place until the selected packet's frames arrive.
+let pressedPointer = null,
+  inspection = null;
+const holdingPage = () => pressedPointer !== null || inspection !== null;
+box.addEventListener('pointerdown', (e) => {
+  if (e.isPrimary && e.button === 0 && e.target.closest('td.gutter')) pressedPointer = e.pointerId;
+});
+function releaseRow(e) {
+  if (e.pointerId === pressedPointer) pressedPointer = null;
+}
+window.addEventListener('pointerup', releaseRow, true);
+window.addEventListener('pointercancel', releaseRow, true);
+window.addEventListener('blur', () => { pressedPointer = null; });
 function counts() {
   const html =
     total.toLocaleString() +
@@ -250,12 +278,15 @@ function counts() {
   if (q('count').innerHTML !== html) q('count').innerHTML = html;
   jumpToLatest.hidden = following || atBottom();
 }
+// Large buffers exceed the WebView's maximum layout height. Compress just
+// the off-screen rows and keep the visible page at its natural row height.
+const spacerHeight = (n) => Math.min(12000000, n * rowHeight);
 function spacer(n, cols) {
   return n
     ? '<tr class="spacer" aria-hidden="true"><td colspan="' +
         cols +
         '" style="height:' +
-        n * rowHeight +
+        spacerHeight(n) +
         'px"></td></tr>'
     : '';
 }
@@ -263,7 +294,12 @@ function firstVisible() {
   let y = box.scrollTop;
   const detail = expanded && box.querySelector('.detail');
   if (detail) y -= Math.min(detail.offsetHeight, Math.max(0, y - detail.offsetTop + 27));
-  return Math.floor(y / rowHeight);
+  const above = spacerHeight(start);
+  if (y < above) return Math.floor(y * start / above);
+  const end = start + rows.length;
+  const below = y - above - rows.length * rowHeight;
+  if (below > 0 && end < total) return end + Math.floor(below * (total - end) / spacerHeight(total - end));
+  return start + Math.floor((y - above) / rowHeight);
 }
 function requestPage() {
   if (!selection || scheduled) return;
@@ -272,6 +308,7 @@ function requestPage() {
 }
 async function fetchPage() {
   scheduled = false;
+  if (holdingPage()) return;
   fetching = true;
   const g = generation,
     tail = following;
@@ -279,27 +316,31 @@ async function fetchPage() {
   const from = tail ? null : Math.max(0, firstVisible() - 40);
   try {
     const page = await rpc('trace_page', { layers: sources(), start: from, limit });
-    if (g !== generation || tail !== following) return;
+    if (g !== generation || tail !== following || holdingPage()) return;
     if (!tail && Math.abs(Math.max(0, firstVisible() - 40) - from) > 24) {
       requestPage();
       return;
     }
+    const first = firstVisible();
+    const inPage = first >= start && first < start + rows.length;
+    const offset = inPage ? box.scrollTop - spacerHeight(start) - (first - start) * rowHeight : 0;
     rows = page.events;
     start = page.start;
     total = page.total;
     pageSeq = page.latest;
     lost = page.lost;
+    const y = spacerHeight(start) + (first - start) * rowHeight;
     if (expanded && !rows.some((e) => e.seq === expanded.event.seq)) {
-      const y = firstVisible() * rowHeight;
       expanded = null;
       log(false, y);
-    } else log(tail);
+    } else log(tail, y + offset);
   } finally {
     fetching = false;
     if (scheduled) requestAnimationFrame(() => attempt(fetchPage));
   }
 }
 function latest() {
+  inspection = null;
   following = true;
   expanded = null;
   jumpToLatest.hidden = true;
@@ -336,22 +377,22 @@ async function sync() {
     if (update.revision < revision) return;
     state(update);
     q('clock').textContent = stamp(update.timestamp_us);
-    if (!selection || g !== generation || update.latest < pageSeq || anchor !== rows[0]?.seq) return;
+    if (holdingPage() || !selection || g !== generation || update.latest < pageSeq || anchor !== rows[0]?.seq) return;
     const view = update.view;
     if (lost !== update.lost) {
       lost = update.lost;
       if (!following && anchor) {
-        const shift = Math.max(0, start - view.before);
+        const shift = spacerHeight(start) - spacerHeight(view.before);
         start = view.before;
         total = view.total;
-        log(false, Math.max(0, box.scrollTop - shift * rowHeight));
+        log(false, Math.max(0, box.scrollTop - shift));
       }
       requestPage();
     } else if (following && view.last > pageSeq) requestPage();
     else if (!following && total !== view.total) {
       total = view.total;
       const bottom = box.querySelector('tbody > .spacer:last-child td');
-      if (bottom) bottom.style.height = (total - start - rows.length) * rowHeight + 'px';
+      if (bottom) bottom.style.height = spacerHeight(total - start - rows.length) + 'px';
       else if (total > start + rows.length)
         box
           .querySelector('tbody')
@@ -415,7 +456,7 @@ function tree() {
   const n = selected(),
     hasChild = ws.nodes.some((layer) => layer.parent === n.id);
   const transport = n.type === 'CAN' || (n.type === 'UART' && !hasChild);
-  const diagnostic = ['ISO-TP', 'COBS'].includes(n.type) && !hasChild;
+  const diagnostic = n.type === 'ISO-TP' || (n.type === 'COBS' && !hasChild);
   function addButton(action, glyph, label, enabled = true) {
     return act(
       action,
@@ -462,7 +503,7 @@ function tree() {
     addButton(
       'diagnostic',
       'diagnostics',
-      n.type === 'ISO-TP' ? 'Add diagnostic · UDS or KWP2000' : 'Add diagnostic · UDS',
+      n.type === 'ISO-TP' ? 'Add diagnostic · UDS, KWP2000 or OBD-II' : 'Add diagnostic · UDS',
       diagnostic,
     ) +
     '</div>' +
@@ -486,7 +527,7 @@ function heading() {
   const columns = act('columns', 'Columns…');
   if (n === allTraffic) {
     q('head').innerHTML =
-      '<b>All traffic</b><span class="grow small">All interfaces and layers</span>' + columns;
+      '<b>All Sessions</b><span class="grow small">All interfaces and layers</span>' + columns + clearButton;
     return;
   }
   if (n.sources) {
@@ -658,12 +699,34 @@ function diagnosticName(x, source = selected()) {
     const nrc = negativeResponse(x.data, source);
     return nrc ? 'NRC ' + nrc.reason : 'Malformed negative response';
   }
+  if (source.type === 'OBD-II')
+    return x.decoded?.parameters?.map((p) => p.name).join(' · ') || x.decoded?.name || 'Unknown';
   const request = x.dir === 'TX' || x.note === 'Observed request' ? sid : byte(parseInt(sid, 16) - 64);
   return find(request, source)?.[1] || 'Unknown';
 }
 function diagnosticDetails(e, source) {
   if (!isDiagnostic(source) || !['TX', 'RX'].includes(e.dir)) return '';
   const nrc = negativeResponse(e.data, source);
+  if (source.type === 'OBD-II' && e.decoded && !nrc) {
+    const d = e.decoded;
+    const line = (label, value) =>
+      '<span class="small">' + esc(label) + '</span><span>' + esc(value) + '</span>';
+    if (d.warning) return line('OBD-II', d.warning);
+    let details = line('Mode', d.mode + ' · ' + d.name + ' · ' + d.kind);
+    if (d.display) details += line('DTCs', d.display);
+    for (const p of d.parameters || []) {
+      let label = p.pid + ' · ' + p.name;
+      if (p.frame != null) label += ' · Frame ' + byte(p.frame);
+      if (p.scaling_id) label += ' · Scale ' + p.scaling_id;
+      let value = p.display || '';
+      if (p.raw && p.raw !== value) value += value ? '  (' + p.raw + ')' : p.raw;
+      details += line(label, value || 'Requested');
+      if (p.ignition) details += line('Ignition', p.ignition);
+      if (p.ready?.length) details += line('Ready', p.ready.join(', '));
+      if (p.incomplete?.length) details += line('Incomplete', p.incomplete.join(', '));
+    }
+    return details;
+  }
   if (!nrc) return '';
   const service = find(nrc.sid, source)?.[1] || 'Unknown';
   return (
@@ -683,9 +746,11 @@ function columnLabels(n) {
       ? { layer: 'Layer', id: 'ID / SID' }
       : n.type === 'CAN'
         ? { id: 'CAN ID' }
-        : isDiagnostic(n)
-          ? { id: 'SID', service: 'Service' }
-          : {}),
+        : n.type === 'OBD-II'
+          ? { id: 'Mode', pid: 'PID / ID', service: 'Parameter', value: 'Value' }
+          : isDiagnostic(n)
+            ? { id: 'SID', service: 'Service' }
+            : {}),
     bytes: 'Bytes',
     hex: 'Data (hex)',
     ascii: 'Data (ASCII)',
@@ -777,7 +842,16 @@ function trafficCell(key, e, source, noticeColumn) {
       const name = esc(sourceName(source) ?? e.id);
       return '<td class="label" title="' + name + '">' + name + '</td>';
     }
+    case 'pid':
+      return '<td>' + esc(e.decoded?.parameters?.map((p) => p.pid).join(' ') || '') + '</td>';
+    case 'value': {
+      const d = e.decoded;
+      const values = d?.parameters?.map((p) => p.display).filter(Boolean).join(' · ');
+      const text = esc(d?.display || values || d?.warning || '');
+      return '<td class="label" title="' + text + '">' + text + '</td>';
+    }
     case 'id':
+      if (selected().type === 'OBD-II') return '<td>' + esc(e.decoded?.mode || '') + '</td>';
       return '<td>' + esc(e.can || (isDiagnostic(source) ? e.data.slice(0, 2) : '')) + '</td>';
     case 'service': {
       const service = notice ? '' : diagnosticName(e, source);
@@ -926,10 +1000,25 @@ function log(follow = false, scrollY = box.scrollTop) {
 }
 async function expand(row) {
   const seq = +row.dataset.row;
-  const g = generation;
-  const detailData = expanded?.event.seq === seq ? null : await rpc('trace_inspect', { seq });
-  if (g !== generation) return;
-  expanded = detailData;
+  if (expanded?.event.seq === seq) {
+    inspection = null;
+    expanded = null;
+    log();
+    onScroll();
+    return;
+  }
+  const pending = (inspection = rpc('trace_inspect', { seq }));
+  try {
+    const detail = await pending;
+    if (inspection !== pending || !row.isConnected) return;
+    if (!detail) {
+      status('This message has expired from the capture.', true);
+      return;
+    }
+    expanded = detail;
+  } finally {
+    if (inspection === pending) inspection = null;
+  }
   following = false;
   log();
   const box = q('log'),
@@ -947,7 +1036,7 @@ function draft() {
   const virtual = root(n)?.device?.startsWith('virtual-');
   return (drafts[n.type + ':' + n.id] ??= {
     sid: 'raw',
-    manual: virtual ? (n.type === 'KWP2000' ? '21 01' : '22 69 6A') : '',
+    manual: virtual ? ({ KWP2000: '21 01', 'OBD-II': '01 0C' }[n.type] || '22 69 6A') : '',
     values: {},
     data: !virtual
       ? ''
@@ -1026,6 +1115,7 @@ function editor() {
   }
   const d = draft(),
     diagnostic = isDiagnostic(n),
+    supportsTester = diagnostic && n.type !== 'OBD-II',
     can = n.type === 'CAN',
     label = diagnostic
       ? 'Send request'
@@ -1036,12 +1126,12 @@ function editor() {
           : 'Send message';
   let s =
     '<div class="tabs">' +
-    (diagnostic
+    (supportsTester
       ? act('sendtab', 'Send', tab === 'send' ? 'selected' : '') +
         act('tester', 'Tester present', tab === 'tester' ? 'selected' : '')
       : '<b style="padding:7px 0">' + label + '</b>') +
     '<div class="right flex">' +
-    (diagnostic ? '<div id="tpstate" class="flex"></div>' : '') +
+    (supportsTester ? '<div id="tpstate" class="flex"></div>' : '') +
     '<button class="plain shortcuts" title="Double-click a message to copy it into Send. Click the arrow to inspect the packet.&#10;' +
     'In frame and message fields, ↑ / ↓ recall history. Enter sends and clears.&#10;' +
     'Shift+Enter retains the message. Hold Shift+Enter to repeat.&#10;' +
@@ -1054,7 +1144,7 @@ function editor() {
       field(can ? 'CAN data (hex)' : 'Data (hex)', 'rawdata', d.data, 'fill') +
       act('send', 'Send', 'accent') +
       '</div>';
-  } else if (tab === 'tester') {
+  } else if (supportsTester && tab === 'tester') {
     s +=
       '<div class="fields">' +
       field('Message (hex)', 'keepmsg', n.message, 'fill') +
@@ -1070,7 +1160,8 @@ function editor() {
     s +=
       '<div class="args ' +
       (count > 2 ? 'many' : '') +
-      '"><label class="service">Service<select id="service">' +
+      '"><label class="service">' + (n.type === 'OBD-II' ? 'Mode' : 'Service') +
+      '<select id="service">' +
       opt('raw', 'Manual entry', d.sid) +
       catalogs[n.type].map((a) => opt(a[0], a[0] + '  ' + a[1], d.sid)).join('') +
       '</select></label>';
@@ -1100,6 +1191,18 @@ function editor() {
       '></label></div>';
   }
   box.innerHTML = s + '</div>';
+  if (n.type === 'OBD-II' && el('arg0')) {
+    const input = el('arg0');
+    attempt(async () => {
+      const { parameters } = await rpc('services', { protocol: n.type, service: d.sid });
+      if (!input.isConnected || !parameters.length) return;
+      const list = document.createElement('datalist');
+      list.id = 'obd-choices';
+      for (const { id, name } of parameters) list.append(new Option(name, id));
+      input.after(list);
+      input.setAttribute('list', list.id);
+    });
+  }
   preview();
   updateTimer();
   if (passive(n))
@@ -1148,6 +1251,7 @@ function render() {
   tree();
   heading();
   generation++;
+  pressedPointer = inspection = null;
   rows = [];
   start = total = pageSeq = 0;
   expanded = null;
@@ -1544,7 +1648,7 @@ function addChild() {
     'child',
     chooseProtocol ? 'Add diagnostic' : 'Add ' + type,
     (chooseProtocol
-      ? '<label>Protocol<select id="protocol"><option value="UDS">UDS · ISO 14229-1</option><option value="KWP2000">KWP2000 · ISO 14230-3</option></select></label>'
+      ? '<label>Protocol<select id="protocol"><option value="UDS">UDS · ISO 14229-1</option><option value="KWP2000">KWP2000 · ISO 14230-3</option><option value="OBD-II">OBD-II · SAE J1979</option></select></label>'
       : '') +
       nameField(type) +
       (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, selected()) : '') +
@@ -1588,7 +1692,9 @@ function config() {
     if (isDiagnostic(n))
       s +=
         field('no_response_timeout_ms', 'noms', n.no_response_timeout_ms, '', num) +
-        field('timeout_ms', 'maxms', n.timeout_ms, '', num) +
+        field('timeout_ms', 'maxms', n.timeout_ms, '', num);
+    if (isDiagnostic(n) && n.type !== 'OBD-II')
+      s +=
         field('Tester present message (hex)', 'keepcfg', n.message) +
         field('Interval (ms)', 'every', n.interval, '', num);
   }
@@ -1738,6 +1844,23 @@ function showIpc(session) {
   q('ipc').title = session?.endpoint || 'Local IPC session';
 }
 async function apply() {
+  if (modal === 'clear-buffer') {
+    const update = await rpc('buffer_clear', { revision });
+    close();
+    lost = 0;
+    state(update, true);
+    status('Master buffer cleared');
+    return;
+  }
+  if (modal === 'settings') {
+    const limits = { rows: el('bufferrows').valueAsNumber, mib: el('buffermib').valueAsNumber };
+    if (!Number.isSafeInteger(limits.rows) || !Number.isSafeInteger(limits.mib) || limits.rows < 1 || limits.mib < 1)
+      throw Error('Enter positive whole numbers for both limits.');
+    await rpc('buffer_settings', { limits });
+    close();
+    status('Buffer settings saved');
+    return;
+  }
   if (modal === 'ipc_start' || modal === 'ipc_stop') {
     const session = await rpc(modal, { name: el('ipcname').value.trim() });
     showIpc(session);
@@ -1826,6 +1949,9 @@ async function apply() {
     Object.assign(cfg, {
       no_response_timeout_ms: int('noms'),
       timeout_ms: int('maxms'),
+    });
+  if (el('keepcfg'))
+    Object.assign(cfg, {
       message: asHex(el('keepcfg').value),
       interval: int('every'),
     });
@@ -1868,6 +1994,22 @@ async function action(a, b, e) {
   await timingQueue.catch(() => {});
   const n = selected();
   switch (a) {
+    case 'clear-buffer':
+      if (!retained) return status('Master buffer is empty');
+      dialog('clear-buffer', 'Clear master buffer?',
+        '<div>Remove all captured rows from every session, including imported frames and decoded messages? Interfaces will stay connected.</div>' +
+        '<div class="small">Save a .ctlog first to keep the current capture.</div>', 'Clear all rows');
+      break;
+    case 'settings': {
+      const { limits, rows, bytes } = await rpc('buffer_settings');
+      dialog('settings', 'Settings',
+        '<b>Master buffer</b><div class="small">' + rows.toLocaleString() + ' rows · ' +
+        (bytes / 1048576).toFixed(1) + ' MiB in use</div><div class="fields">' +
+        field('Maximum rows', 'bufferrows', limits.rows, 'fill', 'type="number" min="1024" max="10000000"') +
+        field('Memory limit (MiB)', 'buffermib', limits.mib, 'fill', 'type="number" min="1"') +
+        '</div><div class="small">All layers share this buffer. Live capture expires the oldest rows when either limit is reached.</div>', 'Save');
+      break;
+    }
     case 'ipc': {
       const session = await rpc('ipc_status');
       dialog(
@@ -2014,7 +2156,7 @@ r.addEventListener('click', (e) => {
   const b = e.target.closest('[data-do]'),
     row = e.target.closest('[data-row]');
   if (!b) {
-    if (row && e.target.closest('.chev')) attempt(() => expand(row));
+    if (row && e.target.closest('td.gutter')) attempt(() => expand(row));
     return;
   }
   attempt(() => action(b.dataset.do, b, e));
@@ -2027,7 +2169,7 @@ box.addEventListener('contextmenu', (e) => {
 });
 r.addEventListener('dblclick', (e) => {
   const row = e.target.closest('[data-row]');
-  if (row && !e.target.closest('.chev')) {
+  if (row && !e.target.closest('td.gutter')) {
     e.preventDefault();
     attempt(() => duplicate(row));
   }
@@ -2052,7 +2194,7 @@ r.addEventListener('change', (e) => {
     return;
   }
   if (id === 'protocol') {
-    if (['UDS', 'KWP2000'].includes(el('custom').value)) el('custom').value = e.target.value;
+    if (protocols.includes(el('custom').value)) el('custom').value = e.target.value;
     return;
   }
   if (id === 'newdev') {
@@ -2158,9 +2300,8 @@ q('exports').insertAdjacentHTML('afterend', providers.map((p) =>
 ).join(''));
 attempt(async () => {
   showIpc(await rpc('ipc_status'));
-  [catalogs.UDS, catalogs.KWP2000] = await Promise.all([
-    rpc('services'),
-    rpc('services', { protocol: 'KWP2000' }),
-  ]);
+  await Promise.all(protocols.map(async (protocol) => {
+    catalogs[protocol] = await rpc('services', { protocol });
+  }));
   await sync();
 });

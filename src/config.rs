@@ -17,10 +17,12 @@ pub enum Kind {
     Uds,
     #[serde(rename = "KWP2000")]
     Kwp,
+    #[serde(rename = "OBD-II")]
+    Obd,
 }
 impl Kind {
     pub fn diagnostic(self) -> bool {
-        matches!(self, Self::Uds | Self::Kwp)
+        matches!(self, Self::Uds | Self::Kwp | Self::Obd)
     }
 }
 
@@ -90,6 +92,8 @@ pub enum Column {
     Layer,
     Id,
     Service,
+    Pid,
+    Value,
     Bytes,
     Hex,
     Ascii,
@@ -193,7 +197,8 @@ impl Workspace {
                     !seen.insert(c)
                         || match c {
                             Column::Layer => !mixed,
-                            Column::Id => !mixed && !matches!(kind, Some(Can | Uds | Kwp)),
+                            Column::Id => !mixed && !matches!(kind, Some(Can | Uds | Kwp | Obd)),
+                            Column::Pid | Column::Value => kind != Some(Obd),
                             Column::Service => !kind.is_some_and(Kind::diagnostic),
                             _ => false,
                         }
@@ -294,21 +299,26 @@ impl Workspace {
                         return Err("Use one COBS decoder per UART".into());
                     }
                 }
-                Uds | Kwp => {
-                    if l.kind == Kwp && self.get(&l.parent)?.kind != Iso {
-                        return Err("KWP2000 requires ISO-TP".into());
+                Uds | Kwp | Obd => {
+                    if l.kind != Uds && self.get(&l.parent)?.kind != Iso {
+                        return Err("KWP2000 and OBD-II require ISO-TP".into());
                     }
-                    if !matches!(self.get(&l.parent)?.kind, Iso | Cobs)
-                        || self.children(&l.parent).count() > 1
-                    {
-                        return Err("Use one diagnostic client per transport".into());
+                    match self.get(&l.parent)?.kind {
+                        Iso => (),
+                        Cobs if self.children(&l.parent).count() == 1 => (),
+                        Cobs => return Err("Use one diagnostic client per COBS channel".into()),
+                        _ => return Err("Diagnostics require a transport".into()),
                     }
-                    if [l.interval, l.no_response_timeout_ms, l.timeout_ms]
+                    if [l.no_response_timeout_ms, l.timeout_ms]
                         .iter()
                         .any(|v| !(1..=3600000).contains(v))
-                        || bytes(&l.message)?.is_empty()
                     {
-                        return Err("Check diagnostic timers and tester present bytes".into());
+                        return Err("Check diagnostic timeouts".into());
+                    }
+                    if l.kind != Obd
+                        && (!(1..=3600000).contains(&l.interval) || bytes(&l.message)?.is_empty())
+                    {
+                        return Err("Check tester present interval and bytes".into());
                     }
                 }
             }

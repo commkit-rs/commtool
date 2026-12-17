@@ -96,8 +96,8 @@ impl ImportExportProvider for Wireshark {
     fn supported_types(&self) -> &'static [DataType] {
         &[DataType::CanFrame]
     }
-    fn try_from_file(&self, input: &mut dyn BufRead) -> Result<Import> {
-        let mut out = Import::default();
+    fn try_from_file(&self, input: &mut dyn BufRead, limits: BufferLimits) -> Result<Import> {
+        let mut out = Import::new(limits);
         match self {
             Self::Pcap => {
                 let mut reader = PcapReader::new(input).map_err(err)?;

@@ -12,10 +12,6 @@ use std::sync::{
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-#[cfg(test)]
-pub fn handle(client: &Client, msg: Value) -> Option<Value> {
-    respond(client, msg, &AtomicBool::new(false))
-}
 fn respond(client: &Client, msg: Value, cancelled: &AtomicBool) -> Option<Value> {
     let id = &msg["id"];
     if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {

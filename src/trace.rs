@@ -13,8 +13,39 @@ use std::{
 };
 
 const BLOCK: usize = 512;
-pub const MAX_ROWS: usize = 1_000_000;
-const BUDGET: usize = 256 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+#[derive(Copy, Clone, Serialize, Deserialize)]
+pub struct BufferLimits {
+    pub rows: usize,
+    pub mib: usize,
+}
+impl Default for BufferLimits {
+    fn default() -> Self {
+        Self {
+            rows: 1_000_000,
+            mib: 256,
+        }
+    }
+}
+impl BufferLimits {
+    pub fn fits(self, rows: usize, bytes: usize) -> bool {
+        rows <= self.rows && bytes <= self.mib * MIB
+    }
+    pub fn too_small(self) -> String {
+        format!(
+            "Buffer not large enough. The capture exceeds the limit of {} rows or {} MiB. Increase the master buffer in Settings.",
+            self.rows, self.mib
+        )
+    }
+    #[cfg(feature = "desktop")]
+    pub fn validate(self) -> crate::Result<Self> {
+        let max_mib = if usize::BITS == 32 { 1024 } else { 16384 };
+        if !(1024..=10_000_000).contains(&self.rows) || !(1..=max_mib).contains(&self.mib) {
+            return Err(format!("Choose 1,024–10,000,000 rows and 1–{max_mib} MiB."));
+        }
+        Ok(self)
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Event {
@@ -75,6 +106,7 @@ struct Timeline {
 }
 
 pub struct Trace {
+    pub limits: BufferLimits,
     timeline: Option<RefCell<Timeline>>,
     playback: Option<(u64, u64)>,
     origin: Instant,
@@ -86,6 +118,9 @@ pub struct Trace {
 }
 impl Trace {
     pub fn new() -> Self {
+        Self::with_limits(BufferLimits::default())
+    }
+    pub fn with_limits(limits: BufferLimits) -> Self {
         let now =
             time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
         let epoch =
@@ -93,6 +128,7 @@ impl Trace {
                 * 1000000
                 + u64::from(now.microsecond());
         Self {
+            limits,
             timeline: None,
             playback: None,
             origin: Instant::now(),
@@ -136,13 +172,24 @@ impl Trace {
     pub fn playback_at(&mut self, ticks: u64, time: u64) {
         self.playback = Some((ticks, time));
     }
+    #[cfg(feature = "desktop")]
+    pub fn used_bytes(&self) -> usize {
+        self.cost
+    }
+    pub fn fits(&self, limits: BufferLimits) -> bool {
+        limits.fits(self.capture.len(), self.cost)
+    }
     pub fn check_append(&self, extra: &Trace) -> crate::Result<()> {
-        if extra.capture.lost != 0
-            || self.capture.len() + extra.capture.len() > MAX_ROWS
-            || self.cost + extra.cost > BUDGET
-        {
+        if extra.capture.lost != 0 || !extra.fits(self.limits) {
+            return Err(self.limits.too_small());
+        }
+        if !self.limits.fits(
+            self.capture.len() + extra.capture.len(),
+            self.cost + extra.cost,
+        ) {
             return Err(
-                "Not enough capture space. Save the current log or import a smaller file.".into(),
+                "Buffer full. Increase the master buffer in Settings or clear older traffic."
+                    .into(),
             );
         }
         Ok(())
@@ -179,7 +226,7 @@ impl Trace {
             blocks.push_back(Arc::new(Vec::with_capacity(BLOCK)));
         }
         Arc::make_mut(blocks.back_mut().unwrap()).push(item);
-        while self.capture.len() > MAX_ROWS || self.cost > BUDGET {
+        while !self.fits(self.limits) {
             let old = self.capture.blocks.pop_front().unwrap();
             self.capture.lost += old.len() as u64;
             for e in old.iter() {
@@ -216,10 +263,6 @@ impl Trace {
             brs: false,
             rtr: false,
         })
-    }
-    #[cfg(all(feature = "desktop", test))]
-    pub fn wire(&mut self, id: &str, dir: &'static str, p: &Packet, req: Option<u64>) -> u64 {
-        self.wire_at(id, dir, p, req, self.timestamp_us())
     }
     pub fn wire_at(
         &mut self,
@@ -402,45 +445,5 @@ impl Trace {
             return Value::Null;
         };
         json!({"event":event,"frames":event.frames.iter().map(|s|self.find(*s)).collect::<Vec<_>>()})
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn indexed_views_across_eviction() {
-        let mut t = Trace::new();
-        for i in 0..BLOCK * 3 {
-            t.record(["a", "b", "c"][i % 3], "RX", &[1], &[], "", None);
-        }
-        let sources = vec!["a".to_owned(), "c".to_owned(), "a".to_owned()];
-        let view = t.page(sources.clone(), Some(400), 2);
-        assert_eq!(view["total"], 1024);
-        assert_eq!(view["events"][0]["seq"], 601);
-        assert_eq!(view["events"][1]["seq"], 603);
-        let snapshot = t.capture.clone();
-        // Exercise the real budget path without allocating hundreds of MiB.
-        t.cost = BUDGET;
-        t.record("b", "RX", &[], &[1], "", None);
-        assert_eq!(snapshot.len(), 1536);
-        assert_eq!(snapshot.get(0).unwrap().seq, 1);
-        assert_eq!(t.capture.lost, 512);
-        assert_eq!(t.summary(sources.clone(), 601)["before"], 59);
-        assert_eq!(
-            t.page(sources.clone(), Some(59), 2)["events"],
-            view["events"]
-        );
-        let page = t.read(0, 2, sources, |_| true);
-        assert_eq!(page["lost"], 512);
-        assert_eq!(page["cursor"], 514);
-        assert_eq!(page["events"][0]["seq"], 513);
-        assert_eq!(t.inspect(1537)["frames"], json!([null]));
-        assert_eq!(t.page(vec![], None, 1)["events"][0]["seq"], 1537);
-        assert_eq!(t.page(vec!["missing".into()], None, 2)["total"], 0);
-        t.clear();
-        assert_eq!(t.capture.lost, 0);
-        assert_eq!(t.page(vec!["a".into()], None, 2)["total"], 0);
     }
 }

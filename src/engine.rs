@@ -58,7 +58,7 @@ impl Engine {
                     ));
                 }
             }
-            let history = self.backfill(&mut next)?;
+            let history = self.backfill(&next)?;
             for n in &mut next {
                 if let Some(old) = self.buses.iter_mut().find(|b| b.cfg.id == n.cfg.id) {
                     if old.unchanged(n) {
@@ -89,7 +89,7 @@ impl Engine {
         self.buses[index]
             .channels
             .iter_mut()
-            .find(|c| c.layer.id == id || c.diag.as_ref().is_some_and(|d| d.id == id))
+            .find(|c| c.contains(id))
             .ok_or_else(|| "Expected transport or diagnostic layer".into())
     }
     pub fn poll(&mut self) -> bool {
@@ -191,7 +191,7 @@ impl Engine {
                 self.next_request += 1;
                 request = Some(self.next_request);
                 Some(Exchange::new(
-                    kind,
+                    self.ws.get(id)?,
                     self.next_request,
                     data.clone(),
                     typed,
@@ -221,12 +221,57 @@ impl Engine {
         }
         Ok(())
     }
+    fn analyze_rows(&self, mut page: Value) -> Value {
+        let obd: Vec<_> = self
+            .ws
+            .nodes
+            .iter()
+            .filter(|n| n.kind == Kind::Obd)
+            .map(|n| n.id.as_str())
+            .collect();
+        if obd.is_empty() {
+            return page;
+        }
+        let annotate = |row: &mut Value| {
+            if row["id"].as_str().is_some_and(|id| obd.contains(&id)) {
+                crate::obd::annotate(row)
+            }
+        };
+        if let Some(rows) = page.get_mut("events").and_then(Value::as_array_mut) {
+            rows.iter_mut().for_each(annotate);
+        } else if let Some(event) = page.get_mut("event") {
+            annotate(event)
+        }
+        page
+    }
     pub fn call(&mut self, method: &str, a: Value) -> Result<Value> {
         self.check_revision(method, &a)?;
         let revision = a["revision"].as_u64();
         let id = a["layer"].as_str().unwrap_or_default();
         match method {
             "workspace_state" => Ok(self.state(None)),
+            #[cfg(feature = "desktop")]
+            "buffer_clear" => {
+                self.trace.clear();
+                Ok(self.state(None))
+            }
+            #[cfg(feature = "desktop")]
+            "buffer_settings" => {
+                if let Some(value) = a.get("limits") {
+                    let limits =
+                        serde_json::from_value::<crate::trace::BufferLimits>(value.clone())
+                            .map_err(|e| e.to_string())?
+                            .validate()?;
+                    if !self.trace.fits(limits) {
+                        return Err("The current capture exceeds those limits. Save and clear the buffer before reducing its size.".into());
+                    }
+                    crate::settings::save(limits)?;
+                    self.trace.limits = limits;
+                }
+                Ok(
+                    json!({"limits":self.trace.limits,"rows":self.trace.capture.len(),"bytes":self.trace.used_bytes()}),
+                )
+            }
             "layer_status" => self.layer_status(id),
             "interface_configure" | "transport_configure" | "diagnostic_configure" => {
                 self.configure_layer(method, &a)
@@ -362,6 +407,9 @@ impl Engine {
             "tester_present" => {
                 let enabled = a["enabled"].as_bool().ok_or("Expected enabled flag")?;
                 let l = self.ws.get(id)?;
+                if l.kind == Kind::Obd {
+                    return Err("OBD-II does not use Tester Present".into());
+                }
                 if !l.kind.diagnostic() {
                     return Err("Select a diagnostic client".into());
                 }
@@ -375,16 +423,17 @@ impl Engine {
                     }
                 }
                 let deadline = self.trace.now() + u64::from(l.interval) * 1000;
-                self.channel(id)?.timer = enabled.then_some(deadline);
+                self.channel(id)?.diagnostic(id)?.timer = enabled.then_some(deadline);
                 Ok(self.state(None))
             }
             "request_result" => {
                 let request = a["request"].as_u64().ok_or("Missing request")?;
                 let ch = self.channel(id)?;
-                if ch.waiting(request) {
+                if ch.waiting(id, request) {
                     return Ok(json!({"request":request,"status":"waiting"}));
                 }
-                ch.results
+                ch.diagnostic(id)?
+                    .results
                     .iter()
                     .find(|r| r["request"] == request)
                     .cloned()
@@ -399,11 +448,11 @@ impl Engine {
             }
             "trace_page" => {
                 let ids = serde_json::from_value(a["layers"].clone()).map_err(|e| e.to_string())?;
-                Ok(self.trace.page(
+                Ok(self.analyze_rows(self.trace.page(
                     ids,
                     a["start"].as_u64().map(|s| s as usize),
                     a["limit"].as_u64().unwrap_or(128) as usize,
-                ))
+                )))
             }
             "trace_read" | "receive" => {
                 let receive = method == "receive";
@@ -425,21 +474,25 @@ impl Engine {
                     .map(crate::config::id_text);
                 let prefix = hex(&bytes(a["prefix"].as_str().unwrap_or(""))?);
                 let request = a["request"].as_u64();
-                Ok(self.trace.read(
-                    a["after"]
-                        .as_u64()
-                        .unwrap_or(if receive { self.trace.seq() } else { 0 }),
-                    a["limit"].as_u64().unwrap_or(if receive { 1 } else { 256 }) as usize,
-                    ids,
-                    |row| {
-                        dir.is_none_or(|d| row.dir == d)
-                            && can.as_ref().is_none_or(|c| &row.can == c)
-                            && request.is_none_or(|r| row.request == Some(r))
-                            && row.data.starts_with(&prefix)
-                    },
+                Ok(self.analyze_rows(
+                    self.trace.read(
+                        a["after"]
+                            .as_u64()
+                            .unwrap_or(if receive { self.trace.seq() } else { 0 }),
+                        a["limit"].as_u64().unwrap_or(if receive { 1 } else { 256 }) as usize,
+                        ids,
+                        |row| {
+                            dir.is_none_or(|d| row.dir == d)
+                                && can.as_ref().is_none_or(|c| &row.can == c)
+                                && request.is_none_or(|r| row.request == Some(r))
+                                && row.data.starts_with(&prefix)
+                        },
+                    ),
                 ))
             }
-            "trace_inspect" => Ok(self.trace.inspect(a["seq"].as_u64().ok_or("Missing seq")?)),
+            "trace_inspect" => {
+                Ok(self.analyze_rows(self.trace.inspect(a["seq"].as_u64().ok_or("Missing seq")?)))
+            }
             _ => Err("Unknown operation".into()),
         }
     }
@@ -473,7 +526,7 @@ impl Client {
         let accepted = self.execute(move |engine| {
             engine.check_revision("send", &args)?;
             if diagnostic && !engine.ws.get(string(&args, "layer")?)?.kind.diagnostic() {
-                return Err("Select a UDS or KWP2000 layer".into());
+                return Err("Select a UDS, KWP2000 or OBD-II layer".into());
             }
             engine.send(&args, Some(tx))
         })?;
@@ -486,6 +539,10 @@ impl Client {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut engine = Engine::new();
+                #[cfg(feature = "desktop")]
+                {
+                    engine.trace.limits = crate::settings::load();
+                }
                 loop {
                     let work = engine.poll();
                     let delay = if work {
@@ -509,6 +566,7 @@ impl Client {
         match method {
             "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
             "services" => return diag::describe_services(&args),
+            "obd_decode" => return Ok(crate::obd::analyze(&bytes(string(&args, "data")?)?)),
             "encode" => {
                 let kind = diag::protocol(&args)?;
                 let data = diag::encode(kind, string(&args, "service")?, &args["fields"])?;
@@ -555,6 +613,10 @@ impl Client {
             if e.revision != revision {
                 return Err("Workspace changed, retry Load".into());
             }
+            if !trace.fits(e.trace.limits) {
+                return Err(e.trace.limits.too_small());
+            }
+            trace.limits = e.trace.limits;
             e.configure(ws, true)?;
             trace.resume();
             e.trace = trace;

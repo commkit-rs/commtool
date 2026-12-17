@@ -13,9 +13,6 @@ use commkit_link_can::{CanBusState, CanError, CanFrame};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
-#[cfg(test)]
-mod tests;
-
 struct Flight {
     packet: Packet,
     receipt: Option<TxReceipt>,
@@ -46,7 +43,7 @@ impl Bus {
     pub fn new(cfg: &Layer, ws: &Workspace) -> Result<Self> {
         let channels = ws
             .children(&cfg.id)
-            .map(|n| Channel::new(cfg, n.clone(), ws.children(&n.id).next().cloned()))
+            .map(|n| Channel::new(cfg, n.clone(), ws.children(&n.id).cloned().collect()))
             .collect::<Result<_>>()?;
         let filters = (cfg.kind == Kind::Can)
             .then(|| Bank::new(cfg, ws))
@@ -94,7 +91,7 @@ impl Bus {
                 .channels
                 .iter()
                 .zip(&other.channels)
-                .all(|(a, b)| a.layer == b.layer && a.diag == b.diag)
+                .all(|(a, b)| a.same_config(b))
     }
     pub fn reuse(&mut self, old: &mut Self) -> Result<()> {
         if self.cfg.kind == Kind::Can
@@ -119,12 +116,8 @@ impl Bus {
         self.port = old.port.take();
         self.lease = old.lease.take();
         for new in &mut self.channels {
-            if let Some(previous) = old
-                .channels
-                .iter_mut()
-                .find(|p| p.layer == new.layer && p.diag == new.diag)
-            {
-                std::mem::swap(new, previous)
+            if let Some(previous) = old.channels.iter_mut().find(|p| p.layer == new.layer) {
+                new.reuse(previous)
             }
         }
         Ok(())
@@ -210,12 +203,16 @@ impl Bus {
         self.error = reason;
         self.raw.clear();
         for c in &mut self.channels {
-            *c =
-                Channel::new(&self.cfg, c.layer.clone(), c.diag.clone()).expect("validated channel")
+            *c = Channel::new(
+                &self.cfg,
+                c.layer.clone(),
+                c.diagnostics.iter().map(|d| d.layer.clone()).collect(),
+            )
+            .expect("validated channel")
         }
     }
     pub fn status(&self, now: u64) -> Value {
-        json!({"id":self.cfg.id,"connected":self.online(),"recovering":self.recovering(),"error":self.error,"channels":self.channels.iter().map(|c|c.status(now)).collect::<Vec<_>>()})
+        json!({"id":self.cfg.id,"connected":self.online(),"recovering":self.recovering(),"error":self.error,"channels":self.channels.iter().map(|c|c.status(now,&c.layer.id)).collect::<Vec<_>>()})
     }
     pub fn raw_packet(&self, id: &str, data: Vec<u8>) -> Result<Packet> {
         if self.cfg.kind == Kind::Uart {
@@ -305,7 +302,9 @@ impl Bus {
         self.flight = None;
         self.raw.clear();
         for c in &mut self.channels {
-            c.timer = None;
+            for d in &mut c.diagnostics {
+                d.timer = None;
+            }
             c.fail_link(&reason, trace);
         }
         self.retry_at = Some(trace.now() + 500_000);

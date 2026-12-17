@@ -10,8 +10,8 @@ impl ImportExportProvider for SavvyCan {
     fn supported_types(&self) -> &'static [DataType] {
         &[DataType::CanFrame]
     }
-    fn try_from_file(&self, input: &mut dyn BufRead) -> Result<Import> {
-        let mut result = Import::default();
+    fn try_from_file(&self, input: &mut dyn BufRead, limits: BufferLimits) -> Result<Import> {
+        let mut result = Import::new(limits);
         let mut has_dir = None;
         // SavvyCAN can export signed microseconds. The earliest row may occur
         // anywhere in the file, so apply one common offset after parsing.

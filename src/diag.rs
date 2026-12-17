@@ -2,7 +2,7 @@
 use crate::{
     Result,
     config::{Kind, Layer, bytes, hex},
-    kwp, uds,
+    kwp, obd, uds,
 };
 use serde_json::{Value, json};
 
@@ -26,13 +26,15 @@ pub fn protocol(args: &Value) -> Result<Kind> {
         None => Ok(Kind::Uds),
         Some(p) if p == "UDS" => Ok(Kind::Uds),
         Some(p) if p == "KWP2000" => Ok(Kind::Kwp),
-        _ => Err("Expected UDS or KWP2000".into()),
+        Some(p) if p == "OBD-II" => Ok(Kind::Obd),
+        _ => Err("Expected UDS, KWP2000 or OBD-II".into()),
     }
 }
 pub fn catalog(kind: Kind) -> Value {
     match kind {
         Kind::Uds => uds::catalog(),
         Kind::Kwp => kwp::catalog(),
+        Kind::Obd => obd::catalog(),
         _ => unreachable!("expected diagnostic layer"),
     }
 }
@@ -48,7 +50,8 @@ fn descriptor<'a>(catalog: &'a Value, sid: &str) -> Result<&'a [Value]> {
         .ok_or_else(|| "Unknown service".into())
 }
 pub fn describe_services(args: &Value) -> Result<Value> {
-    let catalog = catalog(protocol(args)?);
+    let kind = protocol(args)?;
+    let catalog = catalog(kind);
     let Some(sid) = args["service"].as_str() else {
         return Ok(catalog);
     };
@@ -64,12 +67,18 @@ pub fn describe_services(args: &Value) -> Result<Value> {
             "width_bytes":rule.trim_start_matches('?').parse::<usize>().ok(),"did_list":rule=="d"})
         })
         .collect::<Vec<_>>();
-    Ok(json!({"service":service[0],"name":service[1],"fields":fields}))
+    let mut info = json!({"service":service[0],"name":service[1],"fields":fields});
+    if kind == Kind::Obd {
+        info["parameters"] =
+            obd::parameters(u8::from_str_radix(sid, 16).map_err(|_| "Invalid mode")?);
+    }
+    Ok(info)
 }
 fn dispatch(kind: Kind, data: &[u8], reply: Option<&[u8]>) -> Result<bool> {
     match kind {
         Kind::Uds => uds::dispatch(data, reply),
         Kind::Kwp => kwp::dispatch(data, reply),
+        Kind::Obd => obd::dispatch(data, reply),
         _ => Err("Select a diagnostic layer".into()),
     }
 }
@@ -115,6 +124,7 @@ pub fn encode(kind: Kind, sid: &str, fields: &Value) -> Result<Vec<u8>> {
 
 #[derive(Debug)]
 pub struct Exchange {
+    pub layer: String,
     kind: Kind,
     pub id: u64,
     pub data: Vec<u8>,
@@ -126,7 +136,8 @@ pub struct Exchange {
     limit: u64,
 }
 impl Exchange {
-    pub fn new(kind: Kind, id: u64, data: Vec<u8>, typed: bool, periodic: bool) -> Result<Self> {
+    pub fn new(layer: &Layer, id: u64, data: Vec<u8>, typed: bool, periodic: bool) -> Result<Self> {
+        let kind = layer.kind;
         if data.is_empty() {
             return Err("Empty diagnostic request".into());
         }
@@ -137,6 +148,7 @@ impl Exchange {
             validation.unwrap_or(false)
         };
         Ok(Self {
+            layer: layer.id.clone(),
             kind,
             id,
             data,
@@ -183,6 +195,12 @@ impl Exchange {
                     return None;
                 }
                 negative.nrc.raw()
+            } else if self.kind == Kind::Obd {
+                use commkit_diag_sae_j1979::services::x7F_NegativeResponse;
+                let Ok(negative) = x7F_NegativeResponse::try_from(&reply[1..]) else {
+                    return Some("invalid");
+                };
+                negative.nrc.raw()
             } else {
                 let [_, _, code] = reply else { return None };
                 *code
@@ -199,7 +217,7 @@ impl Exchange {
         {
             return None;
         }
-        if self.typed {
+        if self.typed || (self.kind == Kind::Obd && (1..=10).contains(&sid)) {
             match dispatch(self.kind, &self.data, Some(reply)) {
                 Ok(false) => return None,
                 Err(_) => return Some("invalid"),
@@ -211,6 +229,9 @@ impl Exchange {
     pub fn result(&self, status: &str, reply: &[u8]) -> Value {
         let mut result = json!({"request":self.id,"status":status,"data":hex(reply),"periodic":self.periodic,
             "sid":format!("{:02X}", self.data[0])});
+        if self.kind == Kind::Obd && !reply.is_empty() {
+            result["decoded"] = obd::analyze(reply);
+        }
         if status == "negative"
             && let Some(code) = reply.last()
         {

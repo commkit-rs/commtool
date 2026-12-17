@@ -98,8 +98,8 @@ impl ImportExportProvider for Peak {
     fn supported_types(&self) -> &'static [DataType] {
         &[DataType::CanFrame]
     }
-    fn try_from_file(&self, input: &mut dyn BufRead) -> Result<Import> {
-        let mut result = Import::default();
+    fn try_from_file(&self, input: &mut dyn BufRead, limits: BufferLimits) -> Result<Import> {
+        let mut result = Import::new(limits);
         let mut columns = vec!["N", "O", "I", "l", "D"];
         lines(input, |line| {
             if let Some(version) = line.strip_prefix(";$FILEVERSION=") {
