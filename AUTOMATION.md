@@ -83,7 +83,7 @@ with session("bench") as call:
     call("interface_connect", layer="bus")
 ```
 
-Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. CAN supports ISO-TP. UART supports one COBS channel and one Terminal. Both transports accept multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot per transport. Tester present is available on UDS and KWP2000.
+Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. CAN supports ISO-TP. UART supports one COBS channel and one Terminal. Both transports accept multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot per transport. Tester present defaults to "3E 00" for UDS and "3E" for KWP2000. Explicit messages in existing workspaces are preserved.
 
 - `layer_status` shows settings, connectivity, effective passive mode, and the latest trace cursor.
 - `layer_remove` removes one layer. Set `cascade` to remove its descendants and clean up loggers.
@@ -114,7 +114,7 @@ with session("bench") as call:
 | `diagnostic_request` | Send raw `data` or `service` plus `fields`. Returns a matched reply, including `nrc` for a negative response. |
 | `request_result` | Continue waiting on the original `layer` and `request` when status is `waiting`. |
 | `tester_present` | Set `enabled` to start or stop the diagnostic layer's periodic message. Configure `message`, `interval`, `no_response_timeout_ms`, and `timeout_ms` with `diagnostic_configure`. |
-| `trace_read`, `trace_inspect` | Filter by `layers`, direction, CAN ID, prefix, or request. Page with `cursor` as `after`, check `lost`, and inspect a `seq` for backing frames. |
+| `trace_read`, `trace_inspect` | Filter by `layers`, direction, CAN ID, prefix, or request. Page in sequence order with `cursor` as `after`, check `lost`, and inspect a `seq` for backing frames. |
 | `can_monitor` | Set `action` to `open`, `read`, `pause`, `play`, `learn`, `stop`, `clear` or `close`. Each connection has independent monitor state. |
 | `virtual_receive` | Inject a frame or UART bytes on a connected virtual interface. |
 

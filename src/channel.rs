@@ -428,7 +428,7 @@ impl Channel {
             let d = &child.layer;
             child.timer = Some(now + u64::from(d.interval) * 1000);
             *next_request += 1;
-            let data = bytes(&d.message).expect("validated timer");
+            let data = bytes(d.tester_present()).expect("validated timer");
             if let Err(e) = Exchange::new(d, *next_request, data.clone(), false, true)
                 .and_then(|ex| self.start(data, Some(ex)))
             {
@@ -499,7 +499,7 @@ impl Channel {
                         self.rx_frames.push(frame_id)
                     }
                     if v != 0 {
-                        if s.body.len() >= 4120 {
+                        if s.body.len() >= commkit_tp_cobs::max_encoded_len(4095).unwrap() {
                             s.discard = true;
                             s.body.clear();
                             self.rx_frames.clear();
@@ -621,7 +621,8 @@ fn kwp_reply(data: &[u8]) -> Option<Vec<u8>> {
 fn virtual_replies(data: &[u8], now: u64) -> Vec<(u64, Vec<u8>)> {
     let reply = match data {
         [0x3e, 0x80] => return vec![],
-        [0x3e, 0] | [0x3e] => vec![0x7e, 0],
+        [0x3e, 0] => vec![0x7e, 0],
+        [0x3e] => vec![0x7f, 0x3e, 0x13],
         [0x10, s] => vec![0x50, *s, 0, 50, 1, 244],
         [0x22, rest @ ..]
             if !rest.is_empty()

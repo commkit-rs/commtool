@@ -131,7 +131,7 @@ fn direction(s: &str) -> Result<&'static str> {
     }
 }
 fn id(s: &str, extended: bool) -> Result<CanId> {
-    let n = u32::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| "Invalid CAN ID")?;
+    let n = u32::from_str_radix(crate::config::hex_digits(s), 16).map_err(|_| "Invalid CAN ID")?;
     match (extended, n) {
         (false, 0..=0x7ff) => Ok(CanId::Standard(n as u16)),
         (true, 0..=0x1fff_ffff) => Ok(CanId::Extended(n)),

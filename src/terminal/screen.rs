@@ -58,6 +58,13 @@ struct Cell {
     style: Style,
     tail: bool,
 }
+// Clear a glyph only if the edit boundary splits its two display cells.
+fn split_glyph(line: &mut [Cell], at: usize, blank: &Cell) {
+    if at > 0 && line.get(at).is_some_and(|c| c.tail) {
+        line[at - 1..=at].fill(blank.clone());
+    }
+}
+
 impl Cell {
     fn append(&self, out: &mut String) {
         if self.tail {
@@ -210,14 +217,12 @@ impl Screen {
             return;
         }
         let line = &mut g.lines[y];
+        split_glyph(line, x, &Cell::default());
         if self.insert {
+            split_glyph(line, cols - width, &Cell::default());
             line[x..].rotate_right(width)
-        }
-        if line[x].tail && x > 0 {
-            line[x - 1] = Cell::default();
-        }
-        if x + width < cols && line[x + width].tail {
-            line[x + width] = Cell::default();
+        } else {
+            split_glyph(line, x + width, &Cell::default());
         }
         line[x] = Cell {
             ch: c,
@@ -345,6 +350,8 @@ impl Screen {
                     Erase::After => (x, cols),
                     _ => (0, cols),
                 };
+                split_glyph(&mut g.lines[y], start, &blank);
+                split_glyph(&mut g.lines[y], end, &blank);
                 g.lines[y][start..end].fill(blank.clone());
                 if display && part != Erase::After {
                     for row in &mut g.lines[..y] {
@@ -358,8 +365,18 @@ impl Screen {
                 }
             }
             InsertChars(n) | DeleteChars(n) | EraseChars(n) => {
+                let n = (n as usize).min(cols - x);
+                if n == 0 {
+                    return;
+                }
+                split_glyph(&mut g.lines[y], x, &blank);
+                let edge = if matches!(a, InsertChars(_)) {
+                    cols - n
+                } else {
+                    x + n
+                };
+                split_glyph(&mut g.lines[y], edge, &blank);
                 let line = &mut g.lines[y][x..];
-                let n = (n as usize).min(line.len());
                 if matches!(a, DeleteChars(_)) {
                     line.rotate_left(n);
                     let i = line.len() - n;

@@ -57,7 +57,7 @@ window.reply = ({ id, error, value }) => {
   requests.delete(id);
   if (entry) error ? entry.reject(new Error(error)) : entry.resolve(value);
 };
-const find = (sid, source = selected()) => catalogs[source.type]?.find((a) => a[0] === sid);
+const find = (sid, source = selected()) => catalogs[source.type]?.find((a) => a.sid === sid);
 const clean = (s) => String(s).toUpperCase().replace(/\s/g, '');
 function asHex(s, empty = false) {
   const h = clean(s);
@@ -724,7 +724,7 @@ function diagnosticName(x, source = selected()) {
   if (source.type === 'OBD-II')
     return x.decoded?.parameters?.map((p) => p.name).join(' · ') || x.decoded?.name || 'Unknown';
   const request = x.dir === 'TX' || x.note === 'Observed request' ? sid : byte(parseInt(sid, 16) - 64);
-  return find(request, source)?.[1] || 'Unknown';
+  return find(request, source)?.name || 'Unknown';
 }
 function diagnosticDetails(e, source) {
   if (!isDiagnostic(source) || !['TX', 'RX'].includes(e.dir)) return '';
@@ -750,7 +750,7 @@ function diagnosticDetails(e, source) {
     return details;
   }
   if (!nrc) return '';
-  const service = find(nrc.sid, source)?.[1] || 'Unknown';
+  const service = find(nrc.sid, source)?.name || 'Unknown';
   return (
     '<span class="small">Service</span><span>' +
     esc(nrc.sid + ' · ' + service) +
@@ -1072,41 +1072,11 @@ function draft() {
   });
 }
 function defs(s) {
-  return (
-    find(s)
-      ?.slice(2)
-      .map((f) => f.split(':')) || []
-  );
-}
-function build() {
-  const d = draft();
-  if (d.sid === 'raw') return asHex(d.manual);
-  const pieces = defs(d.sid).map(([name, def, rule], i) => {
-    const text = d.values[d.sid + '_' + i] ?? def;
-    let h;
-    try {
-      h = asHex(text, rule?.startsWith('?'));
-    } catch {
-      throw Error(name + ' requires complete hex bytes.');
-    }
-    if (rule === 'd' && len(h) % 2) throw Error('Each DID must contain two bytes.');
-    if (rule === '?1' && len(h) > 1) throw Error(name + ' takes one byte.');
-    if (Number(rule) && len(h) !== Number(rule)) throw Error(name + ' requires ' + rule + ' byte(s).');
-    return h;
-  });
-  if (selected().type === 'UDS' && ['23', '34', '35', '3D'].includes(d.sid)) {
-    let idx = ['34', '35'].includes(d.sid) ? 1 : 0,
-      f = parseInt(pieces[idx], 16);
-    if ((f & 15) !== len(pieces[idx + 1]) || f >> 4 !== len(pieces[idx + 2]))
-      throw Error('Address and size lengths must match Format.');
-    if (d.sid === '3D' && parseInt(clean(pieces[2]), 16) !== len(pieces[3]))
-      throw Error('Size must match data length.');
-  }
-  return [d.sid, ...pieces].filter(Boolean).join(' ');
+  return find(s)?.fields || [];
 }
 function fields() {
   const d = draft();
-  return { service: d.sid, fields: defs(d.sid).map(([, def], i) => d.values[d.sid + '_' + i] ?? def) };
+  return { service: d.sid, fields: defs(d.sid).map(({ default: def }, i) => d.values[d.sid + '_' + i] ?? def) };
 }
 let previewKey = 0;
 async function preview() {
@@ -1186,7 +1156,7 @@ function editor() {
       '"><label class="service">' + (n.type === 'OBD-II' ? 'Mode' : 'Service') +
       '<select id="service">' +
       opt('raw', 'Manual entry', d.sid) +
-      catalogs[n.type].map((a) => opt(a[0], a[0] + '  ' + a[1], d.sid)).join('') +
+      catalogs[n.type].map((a) => opt(a.sid, a.sid + '  ' + a.name, d.sid)).join('') +
       '</select></label>';
     s +=
       d.sid === 'raw'
@@ -1195,7 +1165,7 @@ function editor() {
           count +
           '">' +
           defs(d.sid)
-            .map(([name, def, rule], i) =>
+            .map(({ name, default: def }, i) =>
               field(name + ' (hex)', 'arg' + i, d.values[d.sid + '_' + i] ?? def, 'field'),
             )
             .join('') +
@@ -1389,7 +1359,7 @@ function recall(diff) {
   if (el('canid')) el('canid').value = d.can;
   el('rawdata').value = d.data;
 }
-function duplicate(row) {
+async function duplicate(row) {
   const e = rows.find((x) => x.seq === Number(row.dataset.row));
   if (!e || !['TX', 'RX'].includes(e.dir) || !node(e.id)) return;
   if (selection !== e.id) select(e.id);
@@ -1397,30 +1367,14 @@ function duplicate(row) {
     d = draft();
   tab = 'send';
   if (isDiagnostic(n)) {
+    const sid = e.data.slice(0, 2);
+    const values = e.dir === 'TX' && find(sid)
+      ? await rpc('request_fields', { protocol: n.type, data: e.data })
+      : null;
+    if (selection !== e.id || d !== draft()) return;
     d.manual = e.data;
-    d.sid = 'raw';
-    const sid = e.data.slice(0, 2),
-      args = e.data.split(' ').slice(1);
-    if (e.dir === 'TX' && find(sid)) {
-      const parts = defs(sid),
-        values = [];
-      for (const [name, def, rule] of parts) {
-        const take = rule === '?1' ? 1 : Number(rule) || args.length;
-        values.push(args.splice(0, take).join(' '));
-      }
-      if (!args.length) {
-        const orig = d.values;
-        d.values = { ...orig };
-        d.sid = sid;
-        values.forEach((v, i) => (d.values[sid + '_' + i] = v));
-        try {
-          if (build() !== e.data) throw Error();
-        } catch {
-          d.sid = 'raw';
-          d.values = orig;
-        }
-      }
-    }
+    d.sid = values ? sid : 'raw';
+    values?.forEach((v, i) => (d.values[sid + '_' + i] = v));
   } else {
     d.data = e.data;
     d.index = -1;
@@ -2349,7 +2303,7 @@ q('exports').insertAdjacentHTML('afterend', providers.map((p) =>
 attempt(async () => {
   showIpc(await rpc('ipc_status'));
   await Promise.all(protocols.map(async (protocol) => {
-    catalogs[protocol] = await rpc('services', { protocol });
+    catalogs[protocol] = await rpc('editor_catalog', { protocol });
   }));
   await sync();
 });

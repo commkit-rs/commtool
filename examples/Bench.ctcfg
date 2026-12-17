@@ -5,7 +5,7 @@
   "nodes": [
     {"id":"a","name":"Bench CAN","type":"CAN","device":"virtual-can:1","rate":500000},
     {"id":"t","name":"ECU 10","type":"ISO-TP","parent":"a","tx":"18DA10F9","rx":"18DAF910"},
-    {"id":"d","name":"Bootloader","type":"UDS","parent":"t","no_response_timeout_ms":150,"timeout_ms":5500,"message":"3E","interval":2000},
+    {"id":"d","name":"Bootloader","type":"UDS","parent":"t","no_response_timeout_ms":150,"timeout_ms":5500,"message":"3E 00","interval":2000},
     {"id":"m","name":"ECU 11","type":"ISO-TP","parent":"a","tx":"18DA11F9","rx":"18DAF911","passive":true},
     {"id":"b","name":"Aux CAN","type":"CAN","device":"virtual-can:2","rate":500000},
     {"id":"u","name":"Serial port","type":"UART","device":"virtual-uart:1","rate":115200},

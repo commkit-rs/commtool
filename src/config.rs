@@ -47,10 +47,22 @@ pub struct Layer {
     pub filters: Option<Vec<Filter>>,
     pub no_response_timeout_ms: u32,
     pub timeout_ms: u32,
-    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub interval: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<crate::terminal::Settings>,
+}
+impl Layer {
+    pub fn tester_present(&self) -> &str {
+        self.message
+            .as_deref()
+            .unwrap_or(if self.kind == Kind::Uds {
+                "3E 00"
+            } else {
+                "3E"
+            })
+    }
 }
 impl Default for Layer {
     fn default() -> Self {
@@ -70,7 +82,7 @@ impl Default for Layer {
             rx: "7E8".into(),
             no_response_timeout_ms: 150,
             timeout_ms: 5500,
-            message: "3E".into(),
+            message: None,
             interval: 2000,
             terminal: None,
         }
@@ -326,7 +338,8 @@ impl Workspace {
                         return Err("Check diagnostic timeouts".into());
                     }
                     if l.kind != Obd
-                        && (!(1..=3600000).contains(&l.interval) || bytes(&l.message)?.is_empty())
+                        && (!(1..=3600000).contains(&l.interval)
+                            || bytes(l.tester_present())?.is_empty())
                     {
                         return Err("Check tester present interval and bytes".into());
                     }
@@ -353,8 +366,12 @@ impl Workspace {
     }
 }
 
+pub fn hex_digits(s: &str) -> &str {
+    s.strip_prefix("0X").unwrap_or_else(|| s.trim_prefix("0x"))
+}
+
 pub fn can_id(s: &str) -> Result<CanId> {
-    let s = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let s = hex_digits(s.trim());
     let raw = u32::from_str_radix(s, 16).map_err(|_| "Use a hexadecimal CAN ID")?;
     if s.len() > 8 || !s.bytes().all(|c| c.is_ascii_hexdigit()) || raw > 0x1fff_ffff {
         return Err("Invalid CAN ID".into());
@@ -373,9 +390,16 @@ pub fn id_text(id: CanId) -> String {
     }
 }
 pub fn bytes(s: &str) -> Result<Vec<u8>> {
+    bytes_with_limit(s, 4095)
+}
+
+pub fn bytes_with_limit(s: &str, limit: usize) -> Result<Vec<u8>> {
     let h: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if !h.bytes().all(|c| c.is_ascii_hexdigit()) || !h.len().is_multiple_of(2) || h.len() > 8190 {
-        return Err("Enter up to 4095 complete hexadecimal bytes".into());
+    if !h.bytes().all(|c| c.is_ascii_hexdigit())
+        || !h.len().is_multiple_of(2)
+        || h.len() / 2 > limit
+    {
+        return Err(format!("Enter up to {limit} complete hexadecimal bytes"));
     }
     (0..h.len())
         .step_by(2)

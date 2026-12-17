@@ -52,7 +52,7 @@ impl Bank {
                 .iter()
                 .map(|f| {
                     let id = can_id(&f.id)?;
-                    let mask = u32::from_str_radix(f.mask.trim_start_matches("0x"), 16)
+                    let mask = u32::from_str_radix(crate::config::hex_digits(&f.mask), 16)
                         .map_err(|_| "Invalid hex mask")?;
                     Ok(Filter::masked(id, mask))
                 })

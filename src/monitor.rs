@@ -21,9 +21,9 @@ impl Byte {
             self.mask |= if whole_byte { 0xff } else { diff };
         }
         self.value = value;
-        for bit in 0..8 {
+        for (bit, changed) in self.changed.iter_mut().enumerate() {
             if diff & (1 << bit) != 0 {
-                self.changed[bit] = now;
+                *changed = now;
             }
         }
     }

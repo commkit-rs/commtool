@@ -268,37 +268,37 @@ impl Bus {
                 trace.error(&self.cfg.id, &e);
             }
         }
-        if let (Packet::Frame(f), Some(bank)) = (p, &self.filters) {
-            for (i, (ch, wanted)) in self.channels.iter_mut().zip(bank.recipients(f)).enumerate() {
-                if wanted {
-                    // Reading an RX packet can consume the echo first. Deliver the
-                    // reply to this transport after confirming its outgoing token.
-                    if let Some(t) = &mut self.flight
-                        && t.owner == Some(i)
-                        && f.fd == ch.layer.fd
-                    {
-                        if !t.submitted {
-                            // A response before acceptance cannot belong to this send.
-                            continue;
-                        }
-                        if t.early.len() < 256 {
-                            t.early.push((p.clone(), seq));
-                        } else if t.deadline != 0 {
-                            trace.error(
-                                &ch.layer.id,
-                                "RX backlog while waiting for TX confirmation",
-                            );
-                            t.deadline = 0;
-                        }
-                        continue;
+        let mut recipients = match (p, &self.filters) {
+            (Packet::Frame(f), Some(bank)) => Some(bank.recipients(f)),
+            _ => None,
+        };
+        for (i, ch) in self.channels.iter_mut().enumerate() {
+            if recipients
+                .as_mut()
+                .is_some_and(|iter| iter.next() != Some(true))
+            {
+                continue;
+            }
+            // A driver can expose replies before reporting TX completion. Only
+            // defer the owner. Raw traces and other listeners see each packet now.
+            if let Some(t) = &mut self.flight
+                && t.owner == Some(i)
+                && !matches!(p, Packet::Frame(f) if f.fd != ch.layer.fd)
+            {
+                if !t.submitted {
+                    // Pre-submission serial bytes may continue an earlier COBS frame.
+                    if matches!(p, Packet::Bytes(_)) {
+                        ch.inbound(p, seq, "RX", trace);
                     }
-                    ch.inbound(p, seq, "RX", trace)
+                } else if t.early.len() < 256 {
+                    t.early.push((p.clone(), seq));
+                } else if t.deadline != 0 {
+                    trace.error(&ch.layer.id, "RX backlog while waiting for TX confirmation");
+                    t.deadline = 0;
                 }
+                continue;
             }
-        } else {
-            for ch in &mut self.channels {
-                ch.inbound(p, seq, "RX", trace)
-            }
+            ch.inbound(p, seq, "RX", trace)
         }
     }
     fn fault(&mut self, reason: String, trace: &mut Trace) {

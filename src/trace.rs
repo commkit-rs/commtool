@@ -282,7 +282,7 @@ impl Trace {
             id: id.into(),
             dir: dir.into(),
             data: hex(p.data()),
-            can: frame.map(|f| id_text(f.id)).unwrap_or_default(),
+            can: frame.map_or_default(|f| id_text(f.id)),
             frames: vec![],
             note: String::new(),
             request: req,

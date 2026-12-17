@@ -134,12 +134,15 @@ impl Packet {
 }
 pub trait CanPort: TrackedCan + commkit_link_can::CanFilterBackend {}
 impl<T: TrackedCan + commkit_link_can::CanFilterBackend> CanPort for T {}
-pub trait UartPort: TrackedUart<Packet = UartPacket<4128>> {
+pub const UART_CAPACITY: usize = 4128;
+const _: () = assert!(commkit_tp_cobs::max_encoded_len(4095).unwrap() < UART_CAPACITY);
+
+pub trait UartPort: TrackedUart<Packet = UartPacket<UART_CAPACITY>> {
     fn fault(&mut self, error: UartError) -> Fault {
         Fault::Other(format!("UART: {error:?}"))
     }
 }
-impl UartPort for UartDevice<4128> {
+impl UartPort for UartDevice<UART_CAPACITY> {
     fn fault(&mut self, error: UartError) -> Fault {
         Fault::Other(
             self.take_io_error()
@@ -237,7 +240,7 @@ impl Port {
                 .device
                 .strip_prefix("uart:")
                 .ok_or("Invalid UART device")?;
-            return UartDevice::<4128>::open(port, UartConfig::new_8n1(l.rate))
+            return UartDevice::<UART_CAPACITY>::open(port, UartConfig::new_8n1(l.rate))
                 .map(|u| Self::Uart(Box::new(u)))
                 .map_err(|e| e.to_string());
         }

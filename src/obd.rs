@@ -10,16 +10,21 @@ use commkit_diag_sae_j1979::{
 use serde_json::{Value, json};
 
 // Mode 05 is legacy. The ISO-TP editor offers mode 06 for monitor results.
+use crate::diag::Rule::*;
 crate::diag::services! {
-    0x01 => x01_CurrentData, "Current data", ["PIDs:0C"];
-    0x02 => x02_FreezeFrame, "Freeze frame", ["PID:05:1","Frame:00:1"];
+    0x01 => x01_CurrentData, "Current data", [("PIDs", "0C", Bytes)];
+    0x02 => x02_FreezeFrame, "Freeze frame", [("PID", "05", Fixed(1)),("Frame", "00", Fixed(1))];
     0x03 => x03_StoredDtcs, "Stored DTCs", [];
     0x04 => x04_ClearDtcs, "Clear DTCs and readiness", [];
-    0x06 => x06_OnBoardMonitors, "On-board monitors", ["Monitor ID:00:1"];
+    0x06 => x06_OnBoardMonitors, "On-board monitors", [("Monitor ID", "00", Fixed(1))];
     0x07 => x07_PendingDtcs, "Pending DTCs", [];
-    0x08 => x08_ControlOperation, "Control operation", ["Test ID:00:1","Data::?"];
-    0x09 => x09_VehicleInformation, "Vehicle information", ["Info type:02:1"];
+    0x08 => x08_ControlOperation, "Control operation", [("Test ID", "00", Fixed(1)),("Data", "", OptionalBytes)];
+    0x09 => x09_VehicleInformation, "Vehicle information", [("Info type", "02", Fixed(1))];
     0x0A => x0A_PermanentDtcs, "Permanent DTCs", [];
+}
+
+pub fn legacy_oxygen_test(request: &[u8], reply: Option<&[u8]>) -> Result<bool> {
+    validate::<x05_OxygenSensorTests>(request, reply)
 }
 
 fn validate<S: ObdService>(request: &[u8], reply: Option<&[u8]>) -> Result<bool> {

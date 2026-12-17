@@ -20,6 +20,10 @@ pub fn save<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T
         .create_new(true)
         .open(tmp)
         .map_err(|e| format!("Cannot create {}: {e}", tmp.display()))?;
+    // Only remove the file we created. The writer must close before cleanup on Windows.
+    let cleanup = std::mem::DropGuard::new(tmp, |file| {
+        let _ = fs::remove_file(file);
+    });
     let result = (|| {
         let mut w = BufWriter::with_capacity(256 * 1024, file);
         let result = write(&mut w)?;
@@ -28,12 +32,10 @@ pub fn save<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T
             .map_err(|e| e.to_string())?;
         drop(w);
         fs::rename(tmp, path).map_err(|e| e.to_string())?;
+        std::mem::DropGuard::dismiss(cleanup);
         Ok(result)
     })();
-    result.map_err(|e: String| {
-        let _ = fs::remove_file(tmp);
-        format!("Cannot save {}: {e}", path.display())
-    })
+    result.map_err(|e: String| format!("Cannot save {}: {e}", path.display()))
 }
 
 #[derive(Serialize, Deserialize)]

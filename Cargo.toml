@@ -2,6 +2,7 @@
 name = "commtool"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT"
 description = "Desktop communications workbench and MCP server for commkit"
 repository = "https://github.com/commkit-rs/commtool"

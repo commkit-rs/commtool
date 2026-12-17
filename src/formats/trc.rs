@@ -43,10 +43,13 @@ fn parse(line: &str, columns: &[&str]) -> Result<Option<Frame>> {
             "l" => len = Some(v.parse::<usize>().map_err(err)?),
             "L" => {
                 let dlc = v.parse::<usize>().map_err(err)?;
+                // Dlc::new is the exact-length API available in commkit-link-can 0.2.0.
                 len = Some(
-                    *[0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64]
-                        .get(dlc)
-                        .ok_or("Invalid DLC")?,
+                    (0..=64)
+                        .filter_map(commkit_link_can::Dlc::new)
+                        .nth(dlc)
+                        .ok_or("Invalid DLC")?
+                        .len(),
                 );
             }
             "R" => {

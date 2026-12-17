@@ -6,11 +6,91 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-macro_rules! services {
-    ($($sid:literal => $ty:ty, $name:literal, [$($field:literal),*]);+ $(;)?) => {
-        pub fn catalog() -> serde_json::Value {
-            serde_json::json!([$([format!("{:02X}",$sid),$name,$($field),*]),+])
+#[derive(Clone, Copy)]
+pub(crate) enum Rule {
+    Fixed(usize),
+    OptionalByte,
+    Bytes,
+    OptionalBytes,
+    Dids,
+    // Byte offsets include the SID.
+    Address(usize),
+    Size(usize),
+    Path,
+}
+
+pub(crate) struct FieldSpec {
+    pub name: &'static str,
+    pub default: &'static str,
+    pub rule: Rule,
+}
+
+impl FieldSpec {
+    fn optional(&self) -> bool {
+        matches!(self.rule, Rule::OptionalByte | Rule::OptionalBytes)
+    }
+    fn width(&self) -> Option<usize> {
+        match self.rule {
+            Rule::Fixed(n) => Some(n),
+            Rule::OptionalByte => Some(1),
+            _ => None,
         }
+    }
+    // Evaluate against only the validated fields that precede this one.
+    fn width_in(&self, prefix: &[u8]) -> Result<Option<usize>> {
+        use commkit_diag_iso_14229_1::AddressAndLengthFormatIdentifier as Format;
+        match self.rule {
+            Rule::Address(at) | Rule::Size(at) => {
+                let format = Format::new(*prefix.get(at).ok_or("Missing format")?);
+                if !format.is_valid() {
+                    return Err("Invalid address and length format".into());
+                }
+                let width = if matches!(self.rule, Rule::Address(_)) {
+                    format.memory_address_len()
+                } else {
+                    format.memory_size_len()
+                };
+                Ok(Some(width.into()))
+            }
+            Rule::Path => {
+                let [_, _, hi, lo] = *prefix else {
+                    return Err("Missing path length".into());
+                };
+                Ok(Some(u16::from_be_bytes([hi, lo]).into()))
+            }
+            _ => Ok(self.width()),
+        }
+    }
+
+    fn describe(&self) -> Value {
+        json!({"name":self.name,"default":self.default,"optional":self.optional(),
+        "width_bytes":self.width(),"did_list":matches!(self.rule,Rule::Dids)})
+    }
+    fn legacy(&self) -> String {
+        let suffix = match self.rule {
+            Rule::Fixed(n) => format!(":{n}"),
+            Rule::OptionalByte => ":?1".into(),
+            Rule::OptionalBytes => ":?".into(),
+            Rule::Dids => ":d".into(),
+            Rule::Bytes | Rule::Address(_) | Rule::Size(_) | Rule::Path => String::new(),
+        };
+        format!("{}:{}{suffix}", self.name, self.default)
+    }
+}
+
+pub(crate) struct ServiceSpec {
+    pub sid: u8,
+    pub name: &'static str,
+    pub fields: &'static [FieldSpec],
+}
+
+macro_rules! services {
+    ($($sid:literal => $ty:ty, $name:literal, [$(($label:literal,$default:literal,$rule:expr)),*]);+ $(;)?) => {
+        pub(crate) const SERVICES: &[$crate::diag::ServiceSpec] = &[
+            $($crate::diag::ServiceSpec {sid:$sid, name:$name, fields:&[
+                $($crate::diag::FieldSpec{name:$label,default:$default,rule:$rule}),*
+            ]}),+
+        ];
         pub fn dispatch(request:&[u8],response:Option<&[u8]>) -> Result<bool> {
             match request.first().copied() {
                 $(Some($sid)=>validate::<$ty>(request,response),)+
@@ -30,96 +110,135 @@ pub fn protocol(args: &Value) -> Result<Kind> {
         _ => Err("Expected UDS, KWP2000 or OBD-II".into()),
     }
 }
-pub fn catalog(kind: Kind) -> Value {
+fn specs(kind: Kind) -> &'static [ServiceSpec] {
     match kind {
-        Kind::Uds => uds::catalog(),
-        Kind::Kwp => kwp::catalog(),
-        Kind::Obd => obd::catalog(),
+        Kind::Uds => uds::SERVICES,
+        Kind::Kwp => kwp::SERVICES,
+        Kind::Obd => obd::SERVICES,
         _ => unreachable!("expected diagnostic layer"),
     }
 }
-fn descriptor<'a>(catalog: &'a Value, sid: &str) -> Result<&'a [Value]> {
-    let sid = sid.to_ascii_uppercase();
-    catalog
-        .as_array()
-        .unwrap()
+
+pub fn editor_catalog(kind: Kind) -> Value {
+    Value::Array(
+        specs(kind)
+            .iter()
+            .map(|s| {
+                let fields = s.fields.iter().map(FieldSpec::describe).collect::<Vec<_>>();
+                json!({"sid":format!("{:02X}",s.sid),"name":s.name,"fields":fields})
+            })
+            .collect(),
+    )
+}
+
+pub fn catalog(kind: Kind) -> Value {
+    Value::Array(
+        specs(kind)
+            .iter()
+            .map(|s| {
+                let mut row = vec![json!(format!("{:02X}", s.sid)), json!(s.name)];
+                row.extend(s.fields.iter().map(|f| Value::String(f.legacy())));
+                Value::Array(row)
+            })
+            .collect(),
+    )
+}
+
+fn descriptor(kind: Kind, sid: &str) -> Result<&'static ServiceSpec> {
+    let id = u8::from_str_radix(sid, 16)
+        .ok()
+        .filter(|_| sid.len() == 2 && sid.bytes().all(|b| b.is_ascii_hexdigit()));
+    specs(kind)
         .iter()
-        .find(|s| s[0] == sid)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
+        .find(|s| Some(s.sid) == id)
         .ok_or_else(|| "Unknown service".into())
 }
+
 pub fn describe_services(args: &Value) -> Result<Value> {
     let kind = protocol(args)?;
-    let catalog = catalog(kind);
     let Some(sid) = args["service"].as_str() else {
-        return Ok(catalog);
+        return Ok(catalog(kind));
     };
-    let service = descriptor(&catalog, sid)?;
-    let fields = service[2..]
+    let service = descriptor(kind, sid)?;
+    let fields = service
+        .fields
         .iter()
-        .map(|v| {
-            let mut parts = v.as_str().unwrap().split(':');
-            let label = parts.next().unwrap();
-            let default = parts.next().unwrap_or_default();
-            let rule = parts.next().unwrap_or_default();
-            json!({"name":label,"default":default,"optional":rule.starts_with('?'),
-            "width_bytes":rule.trim_start_matches('?').parse::<usize>().ok(),"did_list":rule=="d"})
-        })
+        .map(FieldSpec::describe)
         .collect::<Vec<_>>();
-    let mut info = json!({"service":service[0],"name":service[1],"fields":fields});
+    let mut info =
+        json!({"service":format!("{:02X}",service.sid),"name":service.name,"fields":fields});
     if kind == Kind::Obd {
-        info["parameters"] =
-            obd::parameters(u8::from_str_radix(sid, 16).map_err(|_| "Invalid mode")?);
+        info["parameters"] = obd::parameters(service.sid);
     }
     Ok(info)
 }
+
 fn dispatch(kind: Kind, data: &[u8], reply: Option<&[u8]>) -> Result<bool> {
     match kind {
         Kind::Uds => uds::dispatch(data, reply),
         Kind::Kwp => kwp::dispatch(data, reply),
+        Kind::Obd if data.first() == Some(&5) => obd::legacy_oxygen_test(data, reply),
         Kind::Obd => obd::dispatch(data, reply),
         _ => Err("Select a diagnostic layer".into()),
     }
 }
 
 pub fn encode(kind: Kind, sid: &str, fields: &Value) -> Result<Vec<u8>> {
-    let catalog = catalog(kind);
-    let defs = &descriptor(&catalog, sid)?[2..];
+    let service = descriptor(kind, sid)?;
     let values = fields
         .as_array()
         .ok_or("Expected an array of hex fields in catalog order")?;
-    if values.len() != defs.len() {
-        return Err(format!("Expected {} fields", defs.len()));
+    if values.len() != service.fields.len() {
+        return Err(format!("Expected {} fields", service.fields.len()));
     }
-    let mut data = bytes(sid)?;
+    let mut data = vec![service.sid];
     let mut omitted = false;
-    for (def, v) in defs.iter().zip(values) {
-        let mut parts = def.as_str().unwrap().split(':');
-        let name = parts.next().unwrap();
-        let rule = parts.nth(1).unwrap_or("");
+    for (field, v) in service.fields.iter().zip(values) {
         let b = bytes(v.as_str().ok_or("Use hex strings")?)?;
-        if rule == "?1" && b.is_empty() {
+        if field.optional() && b.is_empty() {
             omitted = true;
             continue;
         }
         if omitted
-            || (rule != "?" && b.is_empty())
-            || rule
-                .trim_start_matches('?')
-                .parse::<usize>()
-                .is_ok_and(|len| b.len() != len)
-            || (rule == "d" && !b.len().is_multiple_of(2))
+            || b.is_empty()
+            || field.width_in(&data)?.is_some_and(|n| b.len() != n)
+            || (matches!(field.rule, Rule::Dids) && !b.len().is_multiple_of(2))
         {
-            return Err(format!("Invalid {name} length"));
+            return Err(format!("Invalid {} length", field.name));
         }
-        data.extend(b)
+        if data.len() + b.len() > 4095 {
+            return Err("Message too long".into());
+        }
+        data.extend(b);
     }
-    if data.len() > 4095 {
-        return Err("Message too long".into());
-    }
+    // Service parsing also verifies the declared 3D size against the data record.
     dispatch(kind, &data, None)?;
     Ok(data)
+}
+
+pub fn request_fields(kind: Kind, data: &[u8]) -> Result<Value> {
+    let service = specs(kind)
+        .iter()
+        .find(|s| Some(&s.sid) == data.first())
+        .ok_or("Unknown service")?;
+    let mut offset = 1;
+    let mut fields = Vec::new();
+    for field in service.fields {
+        let n = if field.optional() && offset == data.len() {
+            0
+        } else {
+            field
+                .width_in(&data[..offset])?
+                .unwrap_or(data.len() - offset)
+        };
+        fields.push(hex(data.get(offset..offset + n).ok_or("Short field")?));
+        offset += n;
+    }
+    let fields = json!(fields);
+    if offset != data.len() || encode(kind, &format!("{:02X}", service.sid), &fields)? != data {
+        return Err("Cannot represent request as fields".into());
+    }
+    Ok(fields)
 }
 
 #[derive(Debug)]
@@ -202,8 +321,11 @@ impl Exchange {
                 };
                 negative.nrc.raw()
             } else {
-                let [_, _, code] = reply else { return None };
-                *code
+                use commkit_diag_iso_14229_1::services::x7F_NegativeResponse;
+                let Ok(negative) = x7F_NegativeResponse::try_from(&reply[1..]) else {
+                    return Some("invalid");
+                };
+                negative.nrc.raw()
             };
             if code == 0x78 {
                 self.deadline = self.limit;

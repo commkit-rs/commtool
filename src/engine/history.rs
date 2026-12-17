@@ -92,7 +92,13 @@ impl Engine {
                         } else {
                             &mut rx
                         };
-                        (stream, Packet::Bytes(bytes(&row.data)?))
+                        (
+                            stream,
+                            Packet::Bytes(crate::config::bytes_with_limit(
+                                &row.data,
+                                crate::io::UART_CAPACITY,
+                            )?),
+                        )
                     };
                     output.playback_at(row.time, row.time);
                     observer.poll(Instant::from_ticks(row.time), &mut output, &mut ignored);

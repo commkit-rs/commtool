@@ -135,7 +135,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "diagnostic_configure",
-        "Create or patch a UDS, KWP2000 or OBD-II layer. Supply type and parent transport ID on creation. Both ISO-TP and COBS support multiple diagnostic layers sharing one request slot. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (default 3E) and interval (default 2000 ms). Start it separately.",
+        "Create or patch a UDS, KWP2000 or OBD-II layer. Supply type and parent transport ID on creation. Both ISO-TP and COBS support multiple diagnostic layers sharing one request slot. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (UDS default 3E 00, KWP2000 default 3E) and interval (default 2000 ms). Start it separately.",
         json!({"layer":layer,"type":{"type":"string","enum":["UDS","KWP2000","OBD-II"]},"name":text,
                "parent":layer,"passive":flag,"no_response_timeout_ms":timer,"timeout_ms":timer,
                "message":hex,"interval":timer,"revision":number}),
@@ -221,7 +221,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "trace_read",
-        "Read time-ordered trace entries. Page with the returned cursor as after. Check lost for evicted records.",
+        "Read trace entries in sequence order. Backfilled entries can have earlier timestamps. Page with the returned cursor as after. Check lost for evicted records.",
         json!({"after":number,"limit":number,"layers":{"type":"array","items":layer},"dir":{"type":"string","enum":["RX","TX","ERR","INFO"]},
                "can_id":can_id,"prefix":hex,"request":number,"wait_ms":wait,"revision":number}),
         &[],

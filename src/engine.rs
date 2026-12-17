@@ -44,8 +44,13 @@ impl Engine {
     }
     pub fn configure(&mut self, mut ws: Workspace, replace: bool) -> Result<()> {
         ws.validate()?;
-        for layer in ws.nodes.iter_mut().filter(|n| n.kind == Kind::Terminal) {
-            layer.terminal.get_or_insert_default();
+        for layer in &mut ws.nodes {
+            if layer.kind == Kind::Terminal {
+                layer.terminal.get_or_insert_default();
+            }
+            if matches!(layer.kind, Kind::Uds | Kind::Kwp) && layer.message.is_none() {
+                layer.message = Some(layer.tester_present().into());
+            }
         }
         let mut next = ws
             .nodes
@@ -632,7 +637,13 @@ impl Client {
         match method {
             "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
             "services" => return diag::describe_services(&args),
+            "editor_catalog" => return Ok(diag::editor_catalog(diag::protocol(&args)?)),
             "obd_decode" => return Ok(crate::obd::analyze(&bytes(string(&args, "data")?)?)),
+            "request_fields" => {
+                let kind = diag::protocol(&args)?;
+                return Ok(diag::request_fields(kind, &bytes(string(&args, "data")?)?)
+                    .unwrap_or(Value::Null));
+            }
             "encode" => {
                 let kind = diag::protocol(&args)?;
                 let data = diag::encode(kind, string(&args, "service")?, &args["fields"])?;
