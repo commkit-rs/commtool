@@ -9,6 +9,8 @@ use tao::{
 };
 use wry::WebViewBuilder;
 
+mod update;
+
 fn html() -> String {
     macro_rules! icons {
         ($($name:literal),+) => {
@@ -43,6 +45,9 @@ fn html() -> String {
     page
 }
 fn dispatch(client: &Client, method: &str, args: Value) -> Result<Value> {
+    if method == "check_update" {
+        return Ok(update::check().unwrap_or(Value::Null));
+    }
     if method == "import_capture" {
         let revision = args["revision"]
             .as_u64()
@@ -230,6 +235,10 @@ fn webview(window: &Window, document: String, tx: Sender) -> Result<wry::WebView
     let builder = builder
         .with_html(document)
         .with_navigation_handler(move |url| {
+            if url == update::REPOSITORY {
+                let _ = open::that_detached(update::REPOSITORY);
+                return false;
+            }
             (url == "about:blank" || url.starts_with("data:text/html")) && initial.replace(false)
         })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
@@ -347,9 +356,15 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
                 let _ = proxy.send_event(UiEvent::Open(value));
                 continue;
             }
-            let file_op = matches!(
+            let background = matches!(
                 method,
-                "save" | "load" | "save_log" | "load_log" | "import_capture" | "export_capture"
+                "save"
+                    | "load"
+                    | "save_log"
+                    | "load_log"
+                    | "import_capture"
+                    | "export_capture"
+                    | "check_update"
             );
             let client = worker.clone();
             let proxy = proxy.clone();
@@ -368,8 +383,8 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
                     };
                 let _ = proxy.send_event(event);
             };
-            // File pickers and disk I/O must not stall traffic or GUI updates.
-            if file_op {
+            // File pickers, disk I/O and network requests must not stall the GUI.
+            if background {
                 thread::spawn(respond);
             } else {
                 respond()

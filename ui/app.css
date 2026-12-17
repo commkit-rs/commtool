@@ -329,6 +329,23 @@
   border-left: 1px solid var(--line);
   padding-left: 8px;
 }
+#ctdesk #ctupdate {
+  white-space: nowrap;
+}
+#ctdesk #ctupdate.prerelease {
+  color: light-dark(#aa4d00, #ffab52);
+}
+#ctdesk #ctupdate a {
+  background: #ff9d38;
+  color: #231609;
+  padding: 2px 7px;
+  border-radius: 3px;
+  font-weight: 600;
+  text-decoration: none;
+}
+#ctdesk #ctupdate a:hover {
+  text-decoration: underline;
+}
 #ctdesk .title {
   font-size: 14px;
   margin-right: 5px;

@@ -124,6 +124,22 @@ function status(msg, bad = false) {
   q('status').textContent = msg;
   q('status').className = bad ? 'err' : '';
 }
+function showUpdate(update) {
+  if (!update) return;
+  const item = q('update');
+  if (update.status === 'available') {
+    const link = document.createElement('a');
+    link.href = update.url;
+    link.textContent = 'Update Available (' + update.version + ')';
+    item.append(link);
+  } else if (update.status === 'prerelease') {
+    item.className = 'prerelease';
+    item.textContent = 'Pre-release';
+  } else if (update.status === 'current') {
+    item.textContent = 'Up to date';
+  } else return;
+  item.hidden = false;
+}
 function stamp(us) {
   const z = (n) => String(Math.floor(n)).padStart(2, '0');
   return (
@@ -2322,6 +2338,7 @@ r.addEventListener('drop', (e) => {
   drag = '';
 });
 el('logo').innerHTML = icons.icon;
+rpc('check_update').then(showUpdate).catch(() => {});
 q('import').title = providers.map((p) => p.name).join(', ');
 q('exports').insertAdjacentHTML('afterend', providers.map((p) =>
   act('export_capture', esc(p.name) + ' (.' + p.extensions[0] + ')', 'plain',

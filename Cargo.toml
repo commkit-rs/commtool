@@ -12,7 +12,10 @@ keywords = ["can", "iso-tp", "uds", "diagnostics", "mcp"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource", "dep:windows-sys", "dep:pcap-file"]
+desktop = [
+    "dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource",
+    "dep:windows-sys", "dep:pcap-file", "dep:ureq", "dep:toml", "dep:semver", "dep:open",
+]
 
 [dependencies]
 commkit = "0.2.0"
@@ -35,6 +38,10 @@ tao = { version = "0.34", optional = true }
 wry = { version = "0.53", optional = true }
 rfd = { version = "0.15", optional = true }
 pcap-file = { version = "3", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+toml = { version = "0.8", default-features = false, features = ["parse"], optional = true }
+semver = { version = "1", optional = true }
+open = { version = "5", optional = true }
 
 # peak-can-sys 0.2 uses C calling conventions that crash with 32-bit PCAN-Basic.
 [target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
