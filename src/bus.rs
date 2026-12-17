@@ -25,6 +25,7 @@ struct Flight {
 pub struct Bus {
     pub cfg: Layer,
     pub channels: Vec<Channel>,
+    pub terminal: Option<crate::terminal::Terminal>,
     pub filters: Option<Bank>,
     pub monitor: Option<Monitor>,
     pub agent_monitors: HashMap<u64, Monitor>,
@@ -43,6 +44,7 @@ impl Bus {
     pub fn new(cfg: &Layer, ws: &Workspace) -> Result<Self> {
         let channels = ws
             .children(&cfg.id)
+            .filter(|n| n.kind != Kind::Terminal)
             .map(|n| Channel::new(cfg, n.clone(), ws.children(&n.id).cloned().collect()))
             .collect::<Result<_>>()?;
         let filters = (cfg.kind == Kind::Can)
@@ -54,6 +56,7 @@ impl Bus {
             monitor: None,
             agent_monitors: HashMap::new(),
             channels,
+            terminal: None,
             port: None,
             lease: None,
             flight: None,
@@ -194,6 +197,9 @@ impl Bus {
         Ok(())
     }
     pub fn disconnect(&mut self, reason: Option<String>) {
+        if let Some(term) = &mut self.terminal {
+            term.reset_stream();
+        }
         self.retry_at = None;
         self.error_passive = false;
         self.check_at = 0;
@@ -254,6 +260,14 @@ impl Bus {
             return;
         }
         let seq = trace.wire_at(&self.cfg.id, "RX", p, None, time);
+        if let (Packet::Bytes(data), Some(term)) = (p, &mut self.terminal) {
+            let replies = term.feed(data, false, !self.cfg.passive && self.port.is_some());
+            if !replies.is_empty()
+                && let Err(e) = self.queue(Packet::Bytes(replies), None)
+            {
+                trace.error(&self.cfg.id, &e);
+            }
+        }
         if let (Packet::Frame(f), Some(bank)) = (p, &self.filters) {
             for (i, (ch, wanted)) in self.channels.iter_mut().zip(bank.recipients(f)).enumerate() {
                 if wanted {
@@ -399,6 +413,9 @@ impl Bus {
         let id = t.owner.and_then(|i| self.channels[i].request());
         let time = trace.timestamp_us();
         let frame = trace.wire_at(&self.cfg.id, "TX", &t.packet, id, time);
+        if let (Packet::Bytes(data), Some(term)) = (&t.packet, &mut self.terminal) {
+            term.feed(data, true, false);
+        }
         if let Some(receipt) = t.receipt {
             let _ = receipt.send(Ok(frame));
         }

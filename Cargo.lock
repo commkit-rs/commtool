@@ -492,6 +492,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "commkit-term"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "413e418f0bf6f5e290b83a8d8de9f9fbf3acfd13dc643501e2d4c3a7553535a3"
+dependencies = [
+ "vte",
+]
+
+[[package]]
 name = "commkit-tp-cobs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -524,6 +533,7 @@ dependencies = [
  "commkit-hal-peak-can",
  "commkit-link-can",
  "commkit-link-uart",
+ "commkit-term",
  "commkit-tp-cobs",
  "commkit-tp-iso-15765-2",
  "ico",
@@ -536,6 +546,7 @@ dependencies = [
  "tao",
  "time",
  "tokio",
+ "unicode-width",
  "widestring",
  "windows-sys 0.61.2",
  "winresource",
@@ -3568,6 +3579,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3651,6 +3668,16 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
 
 [[package]]
 name = "walkdir"

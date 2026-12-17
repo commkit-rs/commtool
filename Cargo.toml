@@ -24,6 +24,8 @@ commkit-tp-iso-15765-2 = "0.2.0"
 commkit-diag-iso-14229-1 = "0.2.0"
 commkit-diag-iso-14230-3 = "0.2.0"
 commkit-diag-sae-j1979 = "0.2.0"
+commkit-term = "0.2.0"
+unicode-width = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 interprocess = { version = "2.4", features = ["tokio"] }

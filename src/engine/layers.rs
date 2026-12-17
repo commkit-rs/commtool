@@ -9,6 +9,7 @@ fn settings(kind: Kind) -> &'static [&'static str] {
         Kind::Uart => &["device", "interface", "rate"],
         Kind::Iso => &["parent", "tx", "rx", "fd"],
         Kind::Cobs => &["parent"],
+        Kind::Terminal => &["parent", "terminal"],
         Kind::Obd => &["parent", "no_response_timeout_ms", "timeout_ms"],
         Kind::Uds | Kind::Kwp => &[
             "parent",
@@ -101,6 +102,7 @@ impl Engine {
         let expected = match layer.kind {
             Kind::Can | Kind::Uart => "interface_configure",
             Kind::Iso | Kind::Cobs => "transport_configure",
+            Kind::Terminal => "terminal_configure",
             Kind::Uds | Kind::Kwp | Kind::Obd => "diagnostic_configure",
         };
         if method != expected || args.get("type").is_some_and(|t| *t != json!(layer.kind)) {
@@ -117,7 +119,15 @@ impl Engine {
                 key if settings(layer.kind).contains(&key) => (),
                 _ => return Err(format!("{key} is not valid for {}", json!(layer.kind))),
             }
-            config[key] = value.clone();
+            if key == "terminal"
+                && let Some(options) = value.as_object()
+            {
+                for (k, v) in options {
+                    config[key][k] = v.clone();
+                }
+            } else {
+                config[key] = value.clone();
+            }
         }
         layer = serde_json::from_value(config).map_err(|e| e.to_string())?;
         let mut ws = self.ws.clone();

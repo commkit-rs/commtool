@@ -172,7 +172,6 @@ impl Trace {
     pub fn playback_at(&mut self, ticks: u64, time: u64) {
         self.playback = Some((ticks, time));
     }
-    #[cfg(feature = "desktop")]
     pub fn used_bytes(&self) -> usize {
         self.cost
     }

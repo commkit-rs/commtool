@@ -600,7 +600,7 @@ impl Channel {
     }
 }
 
-// Only virtual ISO-TP channels use this small KWP2000 test ECU.
+// Virtual transports use this small KWP2000 test ECU.
 fn kwp_reply(data: &[u8]) -> Option<Vec<u8>> {
     Some(match data {
         [0x3e, 2] => return None,

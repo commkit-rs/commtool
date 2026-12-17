@@ -83,11 +83,25 @@ with session("bench") as call:
     call("interface_connect", layer="bus")
 ```
 
-Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. UART accepts one COBS channel with one UDS client. An ISO-TP channel can have multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot. Tester present is available on UDS and KWP2000.
+Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. CAN supports ISO-TP. UART supports one COBS channel and one Terminal. Both transports accept multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot per transport. Tester present is available on UDS and KWP2000.
 
 - `layer_status` shows settings, connectivity, effective passive mode, and the latest trace cursor.
 - `layer_remove` removes one layer. Set `cascade` to remove its descendants and clean up loggers.
 - Save the `workspace` object from `workspace_state` as a .ctcfg file. Use `workspace_validate` to check a complete configuration before `workspace_apply` with the current revision.
+
+## Serial terminal
+
+A UART can have a Terminal and a COBS channel at the same time. With an existing UART named `serial`, use the following calls to send a line and wait for a prompt.
+
+```python
+with session("bench") as call:
+    call("terminal_configure", layer="console", parent="serial", terminal={"enter": "CRLF"})
+    call("interface_connect", layer="serial")
+    call("terminal_write", layer="console", text="help", enter=True, wait_ms=1000)
+    print(call("terminal_wait", layer="console", text="> ", wait_ms=2000)["text"])
+```
+
+`terminal_read` returns the screen and cursor. Use `offset` to scroll back. `terminal_key` accepts names like `ArrowUp` or `Ctrl+C`. `terminal_clear` resets the display and keeps the UART trace. Query replies are opt-in and disabled during replay or passive monitoring.
 
 ## Work with traffic
 

@@ -87,6 +87,46 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         &["layer", "filters"],
     );
     add(
+        "terminal_configure",
+        "Create or edit a Terminal on a UART parent. Defaults to 80×24, 1000 history lines, CRLF, DEL backspace, direct input, local echo and automatic query replies off.",
+        json!({"layer":layer,"parent":layer,"name":text,"passive":flag,"revision":number,
+        "terminal":{"type":"object","additionalProperties":false,"properties":{
+            "cols":{"type":"integer","minimum":2,"maximum":240},"rows":{"type":"integer","minimum":2,"maximum":100},
+            "scrollback":{"type":"integer","minimum":0,"maximum":10000},"local_echo":flag,"replies":flag,"line_mode":flag,"backspace_del":flag,
+            "enter":{"type":"string","enum":["CR","LF","CRLF"]}}}}),
+        &["layer"],
+    );
+    add(
+        "terminal_read",
+        "Read rendered screen text and one-based cursor. Offset scrolls back by lines. Styled runs contain text, foreground, background, flags and width.",
+        json!({"layer":layer,"offset":number,"styled":flag,"revision":number}),
+        &["layer"],
+    );
+    add(
+        "terminal_wait",
+        "Wait for literal text in the visible screen. Returns matched and the screen. Default 1000 ms.",
+        json!({"layer":layer,"text":text,"wait_ms":wait,"revision":number}),
+        &["layer", "text"],
+    );
+    add(
+        "terminal_write",
+        "Send UTF-8 text, optionally as a paste or followed by the configured Enter. wait_ms waits for TX confirmation.",
+        json!({"layer":layer,"text":text,"enter":flag,"paste":flag,"wait_ms":wait,"revision":number}),
+        &["layer", "text"],
+    );
+    add(
+        "terminal_key",
+        "Send Enter, Escape, Tab, Backspace, ArrowUp/Down/Left/Right, Insert, Delete, Home, End, PageUp, PageDown, Ctrl+C etc. or F1–F12.",
+        json!({"layer":layer,"key":text,"wait_ms":wait,"revision":number}),
+        &["layer", "key"],
+    );
+    add(
+        "terminal_clear",
+        "Reset the local terminal screen and scrollback. Keeps the UART trace.",
+        json!({"layer":layer,"revision":number}),
+        &["layer"],
+    );
+    add(
         "transport_configure",
         "Create or patch an ISO-TP or COBS channel. Supply type and parent interface ID on creation. ISO-TP requires CAN, defaults to TX 7E0 and RX 7E8, with independent fd (default false). COBS requires UART. Passive channels only observe.",
         json!({"layer":layer,"type":{"type":"string","enum":["ISO-TP","COBS"]},"name":text,
@@ -95,7 +135,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "diagnostic_configure",
-        "Create or patch a UDS, KWP2000 or OBD-II layer. Supply type and parent transport ID on creation. ISO-TP supports multiple clients sharing one request slot. COBS accepts one. KWP2000 and OBD-II require ISO-TP. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (default 3E) and interval (default 2000 ms). Start it separately.",
+        "Create or patch a UDS, KWP2000 or OBD-II layer. Supply type and parent transport ID on creation. Both ISO-TP and COBS support multiple diagnostic layers sharing one request slot. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (default 3E) and interval (default 2000 ms). Start it separately.",
         json!({"layer":layer,"type":{"type":"string","enum":["UDS","KWP2000","OBD-II"]},"name":text,
                "parent":layer,"passive":flag,"no_response_timeout_ms":timer,"timeout_ms":timer,
                "message":hex,"interval":timer,"revision":number}),
@@ -116,7 +156,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     add(
         "workspace_apply",
         "Apply a complete v1 workspace with optimistic revision check. New or physically changed devices start disconnected. Use the current workspace as template.",
-        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses parent, tx and rx. COBS uses a UART parent. ISO-TP accepts multiple diagnostics. COBS accepts one. UDS supports ISO-TP and COBS, KWP2000 and OBD-II require ISO-TP. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
+        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses a CAN parent, tx and rx. A UART accepts one COBS and one Terminal. ISO-TP and COBS both accept multiple UDS, KWP2000 and OBD-II layers. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
         &["workspace", "revision"],
     );
     for (name, desc) in [
@@ -283,7 +323,7 @@ fn validate(schema: &Value, value: &Value, path: &str) -> Result<()> {
 pub fn wait_ms(name: &str, args: &Value) -> u64 {
     args["wait_ms"].as_u64().unwrap_or(match name {
         "diagnostic_request" => 10_000,
-        "receive" => 1_000,
+        "receive" | "terminal_wait" => 1_000,
         _ => 0,
     })
 }
@@ -304,7 +344,10 @@ pub fn call(client: &Client, name: &str, mut args: Value, cancelled: &AtomicBool
     check()?;
     let mut sent = None;
     let mut method = name;
-    if matches!(name, "send" | "diagnostic_request") {
+    if matches!(
+        name,
+        "send" | "diagnostic_request" | "terminal_write" | "terminal_key"
+    ) {
         let (mut ack, receipt) = client.submit(args.clone(), name == "diagnostic_request")?;
         if wait == 0 {
             return Ok(ack);
@@ -333,14 +376,26 @@ pub fn call(client: &Client, name: &str, mut args: Value, cancelled: &AtomicBool
         args = json!({"layer":args["layer"], "request":ack["request"]});
         sent = Some(ack);
     }
-    if !matches!(method, "request_result" | "trace_read" | "receive") {
+    if !matches!(
+        method,
+        "request_result" | "trace_read" | "receive" | "terminal_wait"
+    ) {
         return client.call(method, args);
     }
     let mut lost = 0u64;
     loop {
         check()?;
         let mut result = client.call(method, args.clone())?;
-        if method == "request_result" {
+        if method == "terminal_wait" {
+            let matched = result["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(args["text"].as_str().unwrap_or_default());
+            if matched || remaining().is_zero() {
+                result["matched"] = json!(matched);
+                return Ok(result);
+            }
+        } else if method == "request_result" {
             if result["status"] != "waiting" || remaining().is_zero() {
                 if let Some(ack) = sent {
                     result["sent"] = ack["data"].clone();

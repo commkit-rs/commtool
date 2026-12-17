@@ -8,6 +8,7 @@ mod engine;
 mod filters;
 mod io;
 mod kwp;
+mod terminal;
 mod trace;
 mod uds;
 type Result<T> = std::result::Result<T, String>;

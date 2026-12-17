@@ -5,7 +5,8 @@
 <meta name="color-scheme" content="light dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Commtool</title>
-<style>/*STYLE*/</style>
+<style>/*STYLE*/
+/*TERMINAL_STYLE*/</style>
 </head>
 <body>
 <div id="ctdesk">
@@ -14,21 +15,21 @@
   <details class="menu" name="files">
    <summary>Config</summary>
    <div>
-    <button class="plain" data-do="save">Save .ctcfg…<kbd>Ctrl+S</kbd></button>
-    <button class="plain" data-do="load">Load .ctcfg…<kbd>Ctrl+O</kbd></button>
+    <button class="plain" data-do="save">Save .ctcfg<kbd>Ctrl+S</kbd></button>
+    <button class="plain" data-do="load">Load .ctcfg<kbd>Ctrl+O</kbd></button>
    </div>
   </details>
   <details class="menu" name="files">
    <summary>Logs</summary>
    <div>
-    <button class="plain" data-do="save_log">Save .ctlog…<kbd>Ctrl+Shift+S</kbd></button>
-    <button class="plain" data-do="load_log">Load .ctlog…<kbd>Ctrl+Shift+O</kbd></button>
-    <button class="plain" data-do="import_capture" id="ctimport">Import capture…</button>
+    <button class="plain" data-do="save_log">Save .ctlog<kbd>Ctrl+Shift+S</kbd></button>
+    <button class="plain" data-do="load_log">Load .ctlog<kbd>Ctrl+Shift+O</kbd></button>
+    <button class="plain" data-do="import_capture" id="ctimport">Import capture</button>
     <div class="small" id="ctexports">Export</div>
    </div>
   </details>
-  <button id="ctipc" class="plain" data-do="ipc" title="Local IPC session">IPC…</button>
-  <button class="plain" data-do="settings">Settings…</button>
+  <button id="ctipc" class="plain" data-do="ipc" title="Local IPC session">IPC</button>
+  <button class="plain" data-do="settings">Settings</button>
   <span class="sep"></span><span id="ctfile"></span>
  </div>
  <div class="work">
@@ -37,15 +38,23 @@
    <div class="heading flex" id="cthead"></div>
    <div class="log-view">
     <div class="log" id="ctlog" aria-label="Time-ordered traffic" tabindex="0"></div>
+    <div id="ctterminal" tabindex="0" aria-label="Serial terminal" hidden></div>
     <button type="button" id="ctlatest" data-do="latest" title="Jump to latest and resume autoscroll" aria-label="Jump to latest and resume autoscroll" aria-controls="ctlog" hidden></button>
    </div>
    <div id="ctsend"></div>
   </div>
  </div>
- <div class="foot flex small"><span id="ctcount"></span><span id="ctclear"></span><span class="sep"></span><span id="ctstatus" role="status"></span><span class="right" id="connection"></span><span class="mono" id="ctclock" title="Live trace clock"></span></div>
+ <div class="foot flex small">
+  <span id="ctbuffer" title="Master buffer across all sessions"></span>
+  <span id="ctexpired" class="err" title="Older rows expired across all layers"></span>
+  <span id="ctclear"></span><span id="ctcount"></span><span class="sep"></span>
+  <span id="ctstatus" role="status"></span><span class="right" id="connection"></span>
+  <span class="mono" id="ctclock" title="Live trace clock"></span>
+ </div>
  <div id="ctpopup"></div>
 </div>
 <script>const icons=/*ICONS*/;
 const providers=/*FORMATS*/;
-/*SCRIPT*/</script>
+/*SCRIPT*/
+/*TERMINAL_SCRIPT*/</script>
 </body></html>

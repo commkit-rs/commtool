@@ -4,6 +4,7 @@ use crate::{
     channel::Channel,
     config::{Kind, Workspace, bytes, hex},
     diag::{self, Exchange},
+    terminal::Terminal,
     trace::Trace,
 };
 use serde_json::{Value, json};
@@ -41,8 +42,11 @@ impl Engine {
             trace: Trace::new(),
         }
     }
-    pub fn configure(&mut self, ws: Workspace, replace: bool) -> Result<()> {
+    pub fn configure(&mut self, mut ws: Workspace, replace: bool) -> Result<()> {
         ws.validate()?;
+        for layer in ws.nodes.iter_mut().filter(|n| n.kind == Kind::Terminal) {
+            layer.terminal.get_or_insert_default();
+        }
         let mut next = ws
             .nodes
             .iter()
@@ -63,8 +67,16 @@ impl Engine {
                 if let Some(old) = self.buses.iter_mut().find(|b| b.cfg.id == n.cfg.id) {
                     if old.unchanged(n) {
                         std::mem::swap(n, old)
-                    } else if let Err(msg) = n.reuse(old) {
-                        n.error = Some(msg)
+                    } else {
+                        n.terminal = old.terminal.take();
+                        if let Err(msg) = n.reuse(old) {
+                            n.error = Some(msg)
+                        }
+                        if !n.online()
+                            && let Some(term) = &mut n.terminal
+                        {
+                            term.reset_stream();
+                        }
                     }
                 }
             }
@@ -74,8 +86,31 @@ impl Engine {
         }
         self.buses = next;
         self.ws = ws;
+        self.attach_terminals();
         self.revision += 1;
         Ok(())
+    }
+    fn attach_terminals(&mut self) {
+        for bus in &mut self.buses {
+            let previous = bus.terminal.take();
+            if let Some(layer) = self
+                .ws
+                .children(&bus.cfg.id)
+                .find(|n| n.kind == Kind::Terminal)
+            {
+                bus.terminal = Some(Terminal::attach(previous, layer, &self.trace));
+            }
+        }
+    }
+    fn terminal(&mut self, id: &str) -> Result<&mut Terminal> {
+        if self.ws.get(id)?.kind != Kind::Terminal {
+            return Err("Select a terminal layer".into());
+        }
+        let index = self.index(id)?;
+        self.buses[index]
+            .terminal
+            .as_mut()
+            .ok_or_else(|| "Missing terminal".into())
     }
     fn index(&self, id: &str) -> Result<usize> {
         let root = self.ws.root(id)?;
@@ -145,7 +180,14 @@ impl Engine {
     }
     fn state(&self, revision: Option<u64>) -> Value {
         let now = self.trace.now();
-        let mut state = json!({"revision":self.revision,"buses":self.buses.iter().map(|b|b.status(now)).collect::<Vec<_>>(),"latest":self.trace.seq(),"retained":self.trace.capture.len(),"lost":self.trace.capture.lost});
+        let mut state = json!({
+            "revision": self.revision,
+            "buses": self.buses.iter().map(|b| b.status(now)).collect::<Vec<_>>(),
+            "latest": self.trace.seq(),
+            "retained": self.trace.capture.len(),
+            "retained_bytes": self.trace.used_bytes(),
+            "lost": self.trace.capture.lost,
+        });
         if revision != Some(self.revision) {
             state["workspace"] = json!(self.ws)
         }
@@ -166,7 +208,10 @@ impl Engine {
             return Err("Supply can_id when sending a CAN frame".into());
         }
         let typed = args.get("service").is_some();
-        if typed == args.get("data").is_some() || typed != args.get("fields").is_some() {
+        let terminal_input = args.get("text").is_some() || args.get("key").is_some();
+        if !terminal_input
+            && (typed == args.get("data").is_some() || typed != args.get("fields").is_some())
+        {
             return Err("Supply either data or both service and fields".into());
         }
         if kind != Kind::Can && args["can_id"].as_str().is_some_and(|v| !v.is_empty()) {
@@ -175,14 +220,16 @@ impl Engine {
         if typed && !kind.diagnostic() {
             return Err("Service fields require a diagnostic layer".into());
         }
-        let data = if typed {
+        let data = if terminal_input {
+            self.terminal(id)?.input(args)?
+        } else if typed {
             diag::encode(kind, string(args, "service")?, &args["fields"])?
         } else {
             bytes(string(args, "data")?)?
         };
         let wire = hex(&data);
         let mut request = None;
-        if matches!(kind, Kind::Can | Kind::Uart) {
+        if matches!(kind, Kind::Can | Kind::Uart | Kind::Terminal) {
             let b = &mut self.buses[index];
             let p = b.raw_packet(args["can_id"].as_str().unwrap_or(""), data)?;
             b.queue(p, receipt)?
@@ -273,6 +320,17 @@ impl Engine {
                 )
             }
             "layer_status" => self.layer_status(id),
+            "terminal_configure" => {
+                let mut args = a;
+                args["type"] = json!("Terminal");
+                self.configure_layer(method, &args)
+            }
+            "terminal_read" | "terminal_wait" => Ok(self.terminal(id)?.read(&a)),
+            "terminal_clear" => {
+                self.terminal(id)?.clear();
+                Ok(json!({"cleared":true}))
+            }
+            "terminal_write" | "terminal_key" => self.send(&a, None),
             "interface_configure" | "transport_configure" | "diagnostic_configure" => {
                 self.configure_layer(method, &a)
             }
@@ -456,7 +514,7 @@ impl Engine {
             }
             "trace_read" | "receive" => {
                 let receive = method == "receive";
-                let ids: Vec<String> = if receive {
+                let mut ids: Vec<String> = if receive {
                     let layer = self.ws.get(id)?;
                     if layer.kind != Kind::Can && a.get("can_id").is_some() {
                         return Err("CAN ID matching requires a CAN layer".into());
@@ -466,6 +524,14 @@ impl Engine {
                     serde_json::from_value(a.get("layers").cloned().unwrap_or(json!([])))
                         .map_err(|e| e.to_string())?
                 };
+                // Terminal bytes are recorded once, under the parent UART.
+                for id in &mut ids {
+                    if let Ok(layer) = self.ws.get(id)
+                        && layer.kind == Kind::Terminal
+                    {
+                        id.clone_from(&layer.parent);
+                    }
+                }
                 let dir = a["dir"].as_str().or(receive.then_some("RX"));
                 let can = a["can_id"]
                     .as_str()
@@ -620,6 +686,10 @@ impl Client {
             e.configure(ws, true)?;
             trace.resume();
             e.trace = trace;
+            for bus in &mut e.buses {
+                bus.terminal = None;
+            }
+            e.attach_terminals();
             e.next_request = e.next_request.max(next_request);
             Ok(e.state(None))
         })

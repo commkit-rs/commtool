@@ -19,6 +19,7 @@ fn html() -> String {
         "device",
         "interface",
         "transport",
+        "terminal",
         "diagnostics",
         "passive",
         "logger",
@@ -32,6 +33,8 @@ fn html() -> String {
     );
     let page = include_str!("../ui/index.html")
         .replace("/*STYLE*/", include_str!("../ui/app.css"))
+        .replace("/*TERMINAL_STYLE*/", include_str!("../ui/terminal.css"))
+        .replace("/*TERMINAL_SCRIPT*/", include_str!("../ui/terminal.js"))
         .replace("/*ICONS*/", &icons.to_string())
         .replace("/*FORMATS*/", &formats::catalog().to_string())
         .replace("/*SCRIPT*/", include_str!("../ui/app.js"));

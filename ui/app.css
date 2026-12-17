@@ -278,6 +278,23 @@
   width: 100%;
   justify-content: space-between;
 }
+#ctdesk .layer-tools summary.layer-add {
+  display: flex;
+  align-items: center;
+  height: 29px;
+  padding: 4px 8px;
+}
+#ctdesk .layer-tools summary svg:last-child {
+  width: 13px;
+  height: 13px;
+}
+#ctdesk .layer-tools .menu > div {
+  width: 112px;
+}
+#ctdesk .layer-tools .menu button {
+  justify-content: flex-start;
+  padding-inline: 6px;
+}
 #ctdesk .menu kbd {
   font:
     12px 'Segoe UI',
@@ -301,8 +318,12 @@
 #ctdesk .log tr[data-row] td {
   padding-block: 0;
 }
-#ctdesk #ctcount {
+#ctdesk .foot :is(#ctbuffer, #ctexpired, #ctcount) {
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+#ctdesk .foot :is(#ctexpired, #ctcount):empty {
+  display: none;
 }
 #ctdesk #connection:not(:empty) + #ctclock {
   border-left: 1px solid var(--line);

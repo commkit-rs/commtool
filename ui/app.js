@@ -28,7 +28,8 @@ const opt = (key, label, current) =>
   '<option value="' + esc(key) + '" ' + (key === current ? 'selected' : '') + '>' + esc(label) + '</option>';
 const num = 'type="number" min="1" max="3600000" step="1"';
 const catalogs = {};
-const protocols = ['UDS', 'KWP2000', 'OBD-II'];
+const standards = { UDS: 'ISO 14229-1', KWP2000: 'ISO 14230-3', 'OBD-II': 'SAE J1979' };
+const protocols = Object.keys(standards);
 const isDiagnostic = (n) => protocols.includes(n?.type);
 let ws = { name: '', nodes: [], logs: [] },
   live = [],
@@ -108,15 +109,17 @@ function badge(n) {
     '</span>'
   );
 }
+const isTransport = (n) => n?.type === 'ISO-TP' || n?.type === 'COBS';
+function childTypes(parent, moving) {
+  if (isTransport(parent)) return protocols;
+  if (parent?.type === 'CAN') return ['ISO-TP'];
+  if (parent?.type === 'UART')
+    return ['COBS', 'Terminal'].filter((type) =>
+      !ws.nodes.some((n) => n.parent === parent.id && n.type === type && n.id !== moving));
+  return [];
+}
 const validParent = (n, p) =>
-  !!p &&
-  (isDiagnostic(n)
-    ? p.type === 'ISO-TP' || (n.type === 'UDS' && p.type === 'COBS')
-    : n.type === 'ISO-TP'
-      ? p.type === 'CAN' && (!n.fd || p.fd)
-      : n.type === 'COBS'
-        ? p.type === 'UART'
-        : false);
+  childTypes(p, n.id).includes(n.type) && (n.type !== 'ISO-TP' || !n.fd || p.fd);
 function status(msg, bad = false) {
   q('status').textContent = msg;
   q('status').className = bad ? 'err' : '';
@@ -148,7 +151,7 @@ function state(update, force = false) {
     JSON.stringify(live.map((x) => [x.id, x.connected, x.recovering, x.error])) !==
     JSON.stringify(update.buses.map((x) => [x.id, x.connected, x.recovering, x.error]));
   live = update.buses;
-  retained = update.retained;
+  updateBuffer(update);
   if (changed) {
     ws = update.workspace;
     revision = update.revision;
@@ -216,6 +219,7 @@ async function changeFile(action, extension) {
     if (replace) {
       drafts = Object.create(null);
       history = Object.create(null);
+      termHistory.clear();
       tab = 'send';
       selection = action === 'demo' ? 'd' : action === 'load_log' ? allTraffic.id : '';
     }
@@ -231,7 +235,7 @@ async function changeFile(action, extension) {
     status('Load failed', true);
     dialog('load-error', action === 'load' ? 'Could not load configuration' : 'Could not load log',
       '<div>' + esc(error.message) + '</div>' +
-      (action === 'load' ? '' : act('settings', 'Settings…')));
+      (action === 'load' ? '' : act('settings', 'Settings')));
   } finally {
     fileBusy = false;
   }
@@ -266,16 +270,24 @@ function releaseRow(e) {
 window.addEventListener('pointerup', releaseRow, true);
 window.addEventListener('pointercancel', releaseRow, true);
 window.addEventListener('blur', () => { pressedPointer = null; });
+function bufferUsage(rows, bytes) {
+  const size = bytes < 1024 ? bytes + ' B'
+    : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KiB'
+    : (bytes / 1048576).toFixed(2) + ' MiB';
+  return rows.toLocaleString() + (rows === 1 ? ' row' : ' rows') + ' · ' + size;
+}
+function setText(target, text) {
+  if (target && target.textContent !== text) target.textContent = text;
+}
+function updateBuffer(update) {
+  retained = update.retained;
+  const usage = bufferUsage(retained, update.retained_bytes);
+  setText(q('buffer'), 'Buffer ' + usage);
+  setText(q('expired'), update.lost ? update.lost.toLocaleString() + ' expired' : '');
+  setText(el('bufferusage'), usage);
+}
 function counts() {
-  const html =
-    total.toLocaleString() +
-    ' rows' +
-    (lost
-      ? ' <span class="err" title="Older rows expired across all layers">' +
-        lost.toLocaleString() +
-        ' expired</span>'
-      : '');
-  if (q('count').innerHTML !== html) q('count').innerHTML = html;
+  setText(q('count'), selection === allTraffic.id ? '' : total.toLocaleString() + ' in view');
   jumpToLatest.hidden = following || atBottom();
 }
 // Large buffers exceed the WebView's maximum layout height. Compress just
@@ -302,13 +314,13 @@ function firstVisible() {
   return start + Math.floor((y - above) / rowHeight);
 }
 function requestPage() {
-  if (!selection || scheduled) return;
+  if (!selection || scheduled || selected().type === 'Terminal') return;
   scheduled = true;
   if (!fetching) requestAnimationFrame(() => attempt(fetchPage));
 }
 async function fetchPage() {
   scheduled = false;
-  if (holdingPage()) return;
+  if (holdingPage() || selected().type === 'Terminal') return;
   fetching = true;
   const g = generation,
     tail = following;
@@ -377,6 +389,10 @@ async function sync() {
     if (update.revision < revision) return;
     state(update);
     q('clock').textContent = stamp(update.timestamp_us);
+    if (selected().type === 'Terminal') {
+      await refreshTerminal();
+      return;
+    }
     if (holdingPage() || !selection || g !== generation || update.latest < pageSeq || anchor !== rows[0]?.seq) return;
     const view = update.view;
     if (lost !== update.lost) {
@@ -417,16 +433,28 @@ function sourceName(n) {
   const board = ws.device_names?.[root(n)?.device];
   return board ? n.name + ' · ' + board : n?.name;
 }
+function layerGlyph(type) {
+  if (type === 'Terminal') return 'terminal';
+  return protocols.includes(type) ? 'diagnostics' : 'transport';
+}
+function layerMenu(parent) {
+  const choices = childTypes(parent);
+  const trigger = icon('add') + icon(isTransport(parent) ? 'diagnostics' : 'transport');
+  if (!choices.length)
+    return act('add-layer', trigger, 'plain layer-add',
+      'disabled aria-label="Add layer" title="No layers available for this selection"');
+  return (
+    '<details class="menu"><summary class="layer-add" aria-label="Add layer" title="Add layer">' +
+    trigger + icon('collapse') + '</summary><div>' +
+    choices.map((type) => act('add-layer', icon(layerGlyph(type)) + type, 'plain',
+      'data-type="' + type + '" title="' + (standards[type] || type) + '"')).join('') +
+    '</div></details>'
+  );
+}
 function tree() {
   function item(n, i = 0) {
     const kids = ws.nodes.filter((a) => a.parent === n.id);
-    const glyph = n.sources
-      ? 'logger'
-      : isDiagnostic(n)
-        ? 'diagnostics'
-        : n.parent
-          ? 'transport'
-          : 'interface';
+    const glyph = n.sources ? 'logger' : n.parent ? layerGlyph(n.type) : 'interface';
     const dot =
       n.sources || n.parent
         ? ''
@@ -451,18 +479,6 @@ function tree() {
         'node ' + (n.id === selection ? 'sel' : ''),
         'style="--indent:' + i + '" data-id="' + n.id + '" ' + (n.parent ? 'draggable="true"' : ''),
       ) + kids.map((c) => item(c, i + 1)).join('')
-    );
-  }
-  const n = selected(),
-    hasChild = ws.nodes.some((layer) => layer.parent === n.id);
-  const transport = n.type === 'CAN' || (n.type === 'UART' && !hasChild);
-  const diagnostic = n.type === 'ISO-TP' || (n.type === 'COBS' && !hasChild);
-  function addButton(action, glyph, label, enabled = true) {
-    return act(
-      action,
-      icon('add') + icon(glyph),
-      'plain layer-add',
-      'aria-label="' + label + '" title="' + label + '"' + (enabled ? '' : ' disabled'),
     );
   }
   const groups = new Map();
@@ -493,19 +509,9 @@ function tree() {
   }
   q('tree').innerHTML =
     '<div class="layer-tools" role="group" aria-label="Add layers">' +
-    addButton('add', 'device', 'Add device or interface') +
-    addButton(
-      'transport',
-      'transport',
-      transport ? 'Add transport · ' + childKind(n.type) : 'Add transport',
-      transport,
-    ) +
-    addButton(
-      'diagnostic',
-      'diagnostics',
-      n.type === 'ISO-TP' ? 'Add diagnostic · UDS, KWP2000 or OBD-II' : 'Add diagnostic · UDS',
-      diagnostic,
-    ) +
+    act('add', icon('add') + icon('device'), 'plain layer-add',
+      'aria-label="Add device or interface" title="Add device or interface"') +
+    layerMenu(selected()) +
     '</div>' +
     [...groups].map(deviceRow).join('') +
     '<div class="section sidehead tools"><span>Log windows</span>' +
@@ -524,7 +530,7 @@ function heading() {
     q('head').innerHTML = '<b>Workspace</b>';
     return;
   }
-  const columns = act('columns', 'Columns…');
+  const columns = act('columns', 'Columns');
   if (n === allTraffic) {
     q('head').innerHTML =
       '<b>All Sessions</b><span class="grow small">All interfaces and layers</span>' + columns + clearButton;
@@ -538,7 +544,7 @@ function heading() {
       n.sources.map((id) => esc(sourceName(node(id)))).join(' + ') +
       '</span>' +
       columns +
-      act('editlog', 'Sources…');
+      act('editlog', 'Sources');
     return;
   }
   const info = !p && imported(n)
@@ -556,7 +562,7 @@ function heading() {
           (p.type === 'ISO-TP' ? (p.fd ? ' · CAN FD' : ' · Classic CAN') : '') +
           ' / ' +
           n.type
-        : p.name + ' / COBS';
+        : p.name + ' / ' + n.type;
   const inherited = passive(p);
   const mode = imported(n)
     ? '<span class="small">Passive</span>'
@@ -579,9 +585,9 @@ function heading() {
       : '') +
     mode +
     (n.type === 'CAN' && !imported(n) ? act('monitor', 'Monitor', '', 'title="Open CAN Monitor with all CAN IDs"') : '') +
-    columns +
-    (root(n).type === 'CAN' && !imported(n) ? act('filters', 'Filters…') : '') +
-    act('config', 'Configure…') +
+    (n.type === 'Terminal' ? act('term-raw', 'Raw UART') + act('term-clear', 'Clear') : columns) +
+    (root(n).type === 'CAN' && !imported(n) ? act('filters', 'Filters') : '') +
+    act('config', 'Configure') +
     (!imported(n) && (!p || !link?.connected)
       ? act('connect', link?.connected ? 'Disconnect' : 'Connect', link?.connected ? '' : 'accent')
       : '') +
@@ -1109,6 +1115,7 @@ async function preview() {
 function editor() {
   const n = selected(),
     box = q('send');
+  if (n.type === 'Terminal') return;
   if (n.sources) {
     box.innerHTML = '';
     return;
@@ -1213,6 +1220,7 @@ function updateTimer() {
     ch = channel(n),
     target = el('tpstate'),
     link = connection(n);
+  if (n.type === 'Terminal') updateTerminalInput(n);
   if (target) {
     if (ch?.remaining_ms == null) target.innerHTML = '';
     else {
@@ -1256,6 +1264,15 @@ function render() {
   start = total = pageSeq = 0;
   expanded = null;
   following = true;
+  const terminal = selected().type === 'Terminal';
+  box.hidden = terminal;
+  q('terminal').hidden = !terminal;
+  if (terminal) {
+    jumpToLatest.hidden = true;
+    openTerminal(selected());
+    updateTimer();
+    return;
+  }
   log(true);
   editor();
   requestPage();
@@ -1495,7 +1512,7 @@ async function addInterface(preselected = '') {
     .join('');
   let uart = '';
   if (!preselected) {
-    const manual = { id: 'uart:', label: 'Enter serial port…', interfaces: [{ type: 'UART', key: '' }] };
+    const manual = { id: 'uart:', label: 'Enter serial port', interfaces: [{ type: 'UART', key: '' }] };
     devices.push(manual);
     uart =
       '<optgroup label="UART">' +
@@ -1604,9 +1621,9 @@ function manageDevice(id) {
       '<div class="flex">' +
       act('device_connect', 'Connect all') +
       act('device_disconnect', 'Disconnect all') +
-      act('addports', 'Add interfaces…') +
+      act('addports', 'Add interfaces') +
       '</div>' +
-      act('remove-device', 'Remove device…', 'plain err'),
+      act('remove-device', 'Remove device', 'plain err'),
     'Save',
   );
 }
@@ -1640,19 +1657,17 @@ function addresses(n, bus) {
     '</div><span class="small">Use 1–3 hex digits for standard IDs and 4–8 for extended IDs.</span>'
   );
 }
-const childKind = (type) => (type === 'CAN' ? 'ISO-TP' : type === 'UART' ? 'COBS' : 'UDS');
-function addChild() {
-  const type = childKind(selected().type),
-    chooseProtocol = selected().type === 'ISO-TP';
+function addChild(type) {
+  const parent = selected();
+  if (!childTypes(parent).includes(type)) return;
   dialog(
     'child',
-    chooseProtocol ? 'Add diagnostic' : 'Add ' + type,
-    (chooseProtocol
-      ? '<label>Protocol<select id="protocol"><option value="UDS">UDS · ISO 14229-1</option><option value="KWP2000">KWP2000 · ISO 14230-3</option><option value="OBD-II">OBD-II · SAE J1979</option></select></label>'
-      : '') +
-      nameField(type) +
-      (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, selected()) : '') +
-      (imported(selected()) ? '<span class="small">Passive · Decode existing traffic</span>' : check('monitor', 'Passive')),
+    'Add ' + type,
+    nameField(type) +
+      '<input type="hidden" id="childType" value="' + type + '" data-parent="' + parent.id + '">' +
+      (type === 'Terminal' ? terminalFields() : '') +
+      (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, parent) : '') +
+      (imported(parent) ? '<span class="small">Passive · Decode existing traffic</span>' : check('monitor', 'Passive')),
     'Add',
   );
 }
@@ -1689,6 +1704,7 @@ function config() {
         .join('') +
       '</select></label>';
     if (n.type === 'ISO-TP') s += addresses(n, node(n.parent));
+    if (n.type === 'Terminal') s += terminalFields(n.terminal);
     if (isDiagnostic(n))
       s +=
         field('no_response_timeout_ms', 'noms', n.no_response_timeout_ms, '', num) +
@@ -1782,15 +1798,16 @@ async function filters() {
       '<b>CanFilterStore by layer</b>' +
       table(stores, 'Layer') +
       '<div class="small">A set mask bit must match. Broader filters cover narrower subscriptions. Raw CAN subscriptions are editable under Configure.</div>' +
-      act('editfilters', 'Configure ' + esc(bus.name) + '…'),
+      act('editfilters', 'Configure ' + esc(bus.name)),
     '',
   );
 }
 function logger(edit) {
   const n = edit
     ? selected()
-    : { name: 'Logger ' + (ws.logs.length + 1), sources: [node(selection)?.id || ws.nodes[0].id] };
+    : { name: 'Logger ' + (ws.logs.length + 1), sources: [selected().type === 'Terminal' ? selected().parent : node(selection)?.id || ws.nodes[0].id] };
   function part(i, depth = 0) {
+    if (i.type === 'Terminal') return '';
     return (
       '<label class="check" style="margin-left:' +
       depth * 17 +
@@ -1840,7 +1857,7 @@ function remove() {
   );
 }
 function showIpc(session) {
-  q('ipc').textContent = session ? 'IPC · ' + session.name : 'IPC…';
+  q('ipc').textContent = session ? 'IPC · ' + session.name : 'IPC';
   q('ipc').title = session?.endpoint || 'Local IPC session';
 }
 async function apply() {
@@ -1901,9 +1918,12 @@ async function apply() {
     return;
   }
   if (modal === 'child') {
-    const id = uid(),
-      type = el('protocol')?.value || childKind(n.type);
+    const type = el('childType').value;
+    if (n.id !== el('childType').dataset.parent || !childTypes(n).includes(type))
+      throw Error('The selected layer changed. Close this dialog and choose a layer again.');
+    const id = uid();
     const layer = { id, type, name, parent: n.id, passive: imported(n) || el('monitor').checked };
+    if (type === 'Terminal') layer.terminal = terminalOptions();
     if (el('tx'))
       Object.assign(layer, {
         tx: address(el('tx').value),
@@ -1914,6 +1934,7 @@ async function apply() {
     return;
   }
   const cfg = { name };
+  if (el('termCols')) cfg.terminal = terminalOptions();
   if (el('rate')) {
     cfg.rate = +el('rate').value;
     if (!Number.isSafeInteger(cfg.rate) || cfg.rate < 1) throw Error('Enter a positive bit rate.');
@@ -2003,8 +2024,8 @@ async function action(a, b, e) {
     case 'settings': {
       const { limits, rows, bytes } = await rpc('buffer_settings');
       dialog('settings', 'Settings',
-        '<b>Master buffer</b><div class="small">' + rows.toLocaleString() + ' rows · ' +
-        (bytes / 1048576).toFixed(1) + ' MiB in use</div><div class="fields">' +
+        '<b>Master buffer</b><div class="small"><span id="bufferusage">' +
+        bufferUsage(rows, bytes) + '</span> in use</div><div class="fields">' +
         field('Maximum rows', 'bufferrows', limits.rows, 'fill', 'type="number" min="1024" max="10000000"') +
         field('Memory limit (MiB)', 'buffermib', limits.mib, 'fill', 'type="number" min="1"') +
         '</div><div class="small">All layers share this buffer. Live capture expires the oldest rows when either limit is reached.</div>', 'Save');
@@ -2052,9 +2073,21 @@ async function action(a, b, e) {
         'Remove',
       );
       break;
-    case 'transport':
-    case 'diagnostic':
-      addChild();
+    case 'add-layer':
+      addChild(b.dataset.type);
+      break;
+    case 'term-raw':
+      select(n.parent);
+      break;
+    case 'term-clear':
+      await rpc('terminal_clear', { layer: selection, revision });
+      terminalLatest();
+      break;
+    case 'term-latest':
+      terminalLatest();
+      break;
+    case 'term-send':
+      await sendTerminalLine();
       break;
     case 'delete':
       remove();
@@ -2142,6 +2175,7 @@ async function action(a, b, e) {
         revision,
       });
       state(v);
+      if (n.type === 'Terminal' && !connected) focusTerminal();
       status(connected ? 'Disconnected' : 'Connected');
       break;
     }
@@ -2177,7 +2211,7 @@ r.addEventListener('dblclick', (e) => {
 r.addEventListener('input', (e) => {
   const id = e.target.id,
     val = e.target.value;
-  if (modal) return;
+  if (modal || id === 'termLine') return;
   const d = draft();
   if (id === 'rawdata' || id === 'canid') {
     d[id === 'rawdata' ? 'data' : 'can'] = val;
@@ -2191,10 +2225,6 @@ r.addEventListener('change', (e) => {
   const id = e.target.id;
   if (e.target.name === 'port') {
     el('portRate' + e.target.value).disabled = !e.target.checked;
-    return;
-  }
-  if (id === 'protocol') {
-    if (protocols.includes(el('custom').value)) el('custom').value = e.target.value;
     return;
   }
   if (id === 'newdev') {
@@ -2235,6 +2265,7 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (selected().type === 'Terminal' && terminalKey(e)) return;
   const key = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && ['s', 'o'].includes(key)) {
     e.preventDefault();
@@ -2293,7 +2324,7 @@ r.addEventListener('drop', (e) => {
 el('logo').innerHTML = icons.icon;
 q('import').title = providers.map((p) => p.name).join(', ');
 q('exports').insertAdjacentHTML('afterend', providers.map((p) =>
-  act('export_capture', esc(p.name) + ' (.' + p.extensions[0] + ')…', 'plain',
+  act('export_capture', esc(p.name) + ' (.' + p.extensions[0] + ')', 'plain',
     'data-extension="' + p.extensions[0] + '" title="' + (p.extensions[0] === 'pcap'
       ? 'One SocketCAN bus. Direction is unavailable in PCAP.'
       : p.extensions[0] === 'csv' ? 'Classic CAN data frames only' : 'All CAN buses') + '"')

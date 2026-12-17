@@ -13,6 +13,7 @@ pub enum Kind {
     Iso,
     #[serde(rename = "COBS")]
     Cobs,
+    Terminal,
     #[serde(rename = "UDS")]
     Uds,
     #[serde(rename = "KWP2000")]
@@ -48,6 +49,8 @@ pub struct Layer {
     pub timeout_ms: u32,
     pub message: String,
     pub interval: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<crate::terminal::Settings>,
 }
 impl Default for Layer {
     fn default() -> Self {
@@ -69,6 +72,7 @@ impl Default for Layer {
             timeout_ms: 5500,
             message: "3E".into(),
             interval: 2000,
+            terminal: None,
         }
     }
 }
@@ -211,6 +215,9 @@ impl Workspace {
         let mut devices = BTreeMap::new();
         let mut routes = HashSet::new();
         for l in &self.nodes {
+            if l.terminal.is_some() && l.kind != Terminal {
+                return Err("Only a terminal accepts terminal settings".into());
+            }
             if !matches!(l.kind, Can | Uart) && (!l.interface.is_empty() || !l.device.is_empty()) {
                 return Err("Only an interface can reference hardware".into());
             }
@@ -294,20 +301,23 @@ impl Workspace {
                         );
                     }
                 }
-                Cobs => {
-                    if self.get(&l.parent)?.kind != Uart || self.children(&l.parent).count() > 1 {
-                        return Err("Use one COBS decoder per UART".into());
+                Cobs | Terminal => {
+                    if self.get(&l.parent)?.kind != Uart
+                        || self
+                            .children(&l.parent)
+                            .filter(|c| c.kind == l.kind)
+                            .count()
+                            > 1
+                    {
+                        return Err("A UART can have one terminal and one COBS decoder".into());
+                    }
+                    if l.kind == Terminal {
+                        l.terminal.unwrap_or_default().validate()?;
                     }
                 }
                 Uds | Kwp | Obd => {
-                    if l.kind != Uds && self.get(&l.parent)?.kind != Iso {
-                        return Err("KWP2000 and OBD-II require ISO-TP".into());
-                    }
-                    match self.get(&l.parent)?.kind {
-                        Iso => (),
-                        Cobs if self.children(&l.parent).count() == 1 => (),
-                        Cobs => return Err("Use one diagnostic client per COBS channel".into()),
-                        _ => return Err("Diagnostics require a transport".into()),
+                    if !matches!(self.get(&l.parent)?.kind, Iso | Cobs) {
+                        return Err("Diagnostics require an ISO-TP or COBS transport".into());
                     }
                     if [l.no_response_timeout_ms, l.timeout_ms]
                         .iter()
