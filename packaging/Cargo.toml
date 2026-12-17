@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# This must build before the sibling Commkit repositories exist.
 [workspace]
 
 [dependencies]

@@ -108,7 +108,7 @@ fn macos(sh: &Shell, version: &str) -> Result<()> {
     let bin = sh.create_dir(app.join("MacOS"))?.join("commtool");
     let resources = sh.create_dir(app.join("Resources"))?;
     cmd!(sh,"lipo -create target/aarch64-apple-darwin/release/commtool target/x86_64-apple-darwin/release/commtool -output {bin}").run()?;
-    cmd!(sh, "lipo -verify_arch arm64 x86_64 {bin}").run()?;
+    cmd!(sh, "lipo {bin} -verify_arch arm64 x86_64").run()?;
     cmd!(sh, "{bin} --services OBD-II").ignore_stdout().run()?;
 
     let plist = app.join("Info.plist");

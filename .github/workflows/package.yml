@@ -18,18 +18,11 @@ jobs:
       matrix:
         os: [windows-2025, macos-15, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: commtool
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.revision }}
-          path: commtool
           persist-credentials: false
-
-      - name: Restore pinned Commkit crates
-        run: cargo xtask restore
 
       - name: Install macOS packaging dependencies
         if: runner.os == 'macOS'
@@ -47,7 +40,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.revision }}-${{ runner.os }}
-          path: commtool/target/dist/*
+          path: target/dist/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

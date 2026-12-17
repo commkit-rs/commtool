@@ -388,6 +388,8 @@ dependencies = [
 [[package]]
 name = "commkit"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e94cdadc552adf88f27cfe9ced7a5001ab6f4679d31bf5c426424da5eb9abf14"
 dependencies = [
  "fugit",
 ]
@@ -395,6 +397,8 @@ dependencies = [
 [[package]]
 name = "commkit-diag"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a77fdddee2805b1a88587d1dbbd1a2edda7adc75fd53523541d78adc2ac6451c"
 dependencies = [
  "commkit",
 ]
@@ -402,6 +406,8 @@ dependencies = [
 [[package]]
 name = "commkit-diag-iso-14229-1"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3dc4c09f2bfb0157aef8469ac5f0885f5f3f96392a206ceda40199f622549202"
 dependencies = [
  "commkit",
  "commkit-diag",
@@ -410,6 +416,8 @@ dependencies = [
 [[package]]
 name = "commkit-diag-iso-14230-3"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11ae78479706572fce6e83254e64e3029ac4be7f595d4c24c494a796ef809acf"
 dependencies = [
  "commkit",
  "commkit-diag",
@@ -418,6 +426,8 @@ dependencies = [
 [[package]]
 name = "commkit-diag-sae-j1979"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f771aba38f34bf97f63cdf873ce5a5044b978a900fd87276850475667eb92c0"
 dependencies = [
  "commkit",
  "commkit-diag",
@@ -426,6 +436,8 @@ dependencies = [
 [[package]]
 name = "commkit-hal-desktop"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01696e8fe3aa9453c5d763f87a49bc00855b4d95b93858e0155a83184c160403"
 dependencies = [
  "commkit",
  "commkit-link-can",
@@ -438,6 +450,8 @@ dependencies = [
 [[package]]
 name = "commkit-hal-j2534"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecfc0aad7470e84e231f0380d490947b2531b17d57d65999bb2a9e5f6355af9f"
 dependencies = [
  "commkit",
  "commkit-hal-desktop",
@@ -449,6 +463,8 @@ dependencies = [
 [[package]]
 name = "commkit-hal-peak-can"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1dd7cff00bdcc39ccd0bb25a3d12b78352711861ff9648c6d8304c8ba7c7e09"
 dependencies = [
  "commkit",
  "commkit-hal-desktop",
@@ -460,6 +476,8 @@ dependencies = [
 [[package]]
 name = "commkit-link-can"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c18767220547ee941290fae1e0d391298dcf2413d133c0390312dc881ee7981c"
 dependencies = [
  "commkit",
 ]
@@ -467,6 +485,8 @@ dependencies = [
 [[package]]
 name = "commkit-link-uart"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc97fb19f28a9d033f786adbf2bdb5812cb038616c59aa96ca830211aedb7da5"
 dependencies = [
  "commkit",
 ]
@@ -474,6 +494,8 @@ dependencies = [
 [[package]]
 name = "commkit-tp-cobs"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6a3dfea2279431b6bcc587dbd5cb86af35a9b533c2de10c71003db9a1428bec"
 dependencies = [
  "commkit",
  "commkit-link-uart",
@@ -482,6 +504,8 @@ dependencies = [
 [[package]]
 name = "commkit-tp-iso-15765-2"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "359ffcb101e8d0297b7b84bce9bf4ac51025fc513dd94479563f53205a23597a"
 dependencies = [
  "commkit",
  "commkit-link-can",

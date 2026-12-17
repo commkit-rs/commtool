@@ -1,5 +1,4 @@
 mod ci;
-mod deps;
 mod package;
 
 use anyhow::{Result, bail};
@@ -13,16 +12,12 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["update"] => deps::update(&sh),
-        ["restore"] => deps::restore(&sh),
         ["package"] => package::build(&sh, false),
         ["portable"] if cfg!(windows) => package::build(&sh, true),
         ["plan"] => ci::plan(&sh),
         ["publish"] => ci::publish(&sh, false),
         ["publish", "--dry-run"] => ci::publish(&sh, true),
-        _ => bail!(
-            "Usage: cargo xtask update | restore | package | portable | plan | publish [--dry-run]"
-        ),
+        _ => bail!("Usage: cargo xtask package | portable | plan | publish [--dry-run]"),
     }
 }
 
