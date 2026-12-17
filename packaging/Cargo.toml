@@ -1,0 +1,15 @@
+[package]
+name = "commtool-xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# This must build before the sibling Commkit repositories exist.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+sha2 = "0.10"
+toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
+xshell = "0.2"

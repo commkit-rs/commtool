@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Commtool
+Comment=Inspect hardware, transport and diagnostic traffic
+Exec=commtool
+Icon=commtool
+Terminal=false
+Categories=Development;Utility;

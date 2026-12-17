@@ -4,6 +4,12 @@ use std::{env, fs, path::PathBuf};
 
 fn path() -> Result<PathBuf> {
     #[cfg(windows)]
+    if let Ok(exe) = env::current_exe()
+        && exe.with_extension("portable").is_file()
+    {
+        return Ok(exe.with_file_name("buffer.json"));
+    }
+    #[cfg(windows)]
     let root = env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
     let root = env::home_dir().map(|p| p.join("Library/Application Support"));

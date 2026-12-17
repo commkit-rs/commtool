@@ -1,4 +1,5 @@
 /target/
+/packaging/target/
 *.ctcfg.tmp
 *.ctlog.tmp
 *.csv.tmp
