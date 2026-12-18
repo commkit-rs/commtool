@@ -132,6 +132,10 @@ impl super::Client {
         use serde_json::json;
         use std::collections::BTreeMap;
 
+        // A header-only capture has no bus to add. Leave the workspace intact.
+        if import.frames.is_empty() {
+            return Ok(json!({"rows":0,"skipped":0}));
+        }
         let (mut ws, mut counter): (Workspace, u64) = self.execute(move |e| {
             if e.revision != revision {
                 return Err("Workspace changed, retry import".into());
@@ -196,6 +200,7 @@ impl super::Client {
         // in the way, keep the parsed file while the user decides off-thread.
         let commit = |ws: Workspace, staged: Trace, clear: bool| {
             let selected = selected.clone();
+            let first_issue = import.first_issue.clone();
             self.execute(move |e| {
                 if e.revision != revision {
                     return Err("Workspace changed, retry import".into());
@@ -215,6 +220,7 @@ impl super::Client {
                 state["imported"] = json!(selected);
                 state["rows"] = json!(rows);
                 state["skipped"] = json!(import.skipped);
+                state["first_issue"] = json!(first_issue);
                 Ok(Ok(state))
             })
         };

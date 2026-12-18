@@ -1,5 +1,49 @@
 use super::*;
 pub struct SavvyCan;
+
+fn parse_row<'a>(
+    mut fields: impl Iterator<Item = &'a str>,
+    has_dir: bool,
+    columns: usize,
+) -> Result<(i64, Frame)> {
+    let mut next = || fields.next().ok_or("Missing CSV field");
+    let time = next()?
+        .parse::<i64>()
+        .map_err(|_| "Invalid microsecond timestamp")?;
+    let raw = next()?;
+    let flag = next()?;
+    let extended = if flag == "1" || flag.eq_ignore_ascii_case("true") {
+        true
+    } else if flag == "0" || flag.eq_ignore_ascii_case("false") {
+        false
+    } else {
+        return Err("Invalid Extended flag".into());
+    };
+    let dir = if has_dir { direction(next()?)? } else { "RX" };
+    let bus = next()?.parse().map_err(|_| "Invalid bus number")?;
+    let len = next()?.parse().map_err(|_| "Invalid frame length")?;
+    let data = payload(&mut fields, len)?;
+    // Short frames may be padded to the header width. Further nonempty
+    // fields indicate a joined record, not additional bytes of this frame.
+    if fields
+        .skip(columns.saturating_sub(len))
+        .any(|v| !v.is_empty())
+    {
+        return Err("Unexpected data after CAN frame".into());
+    }
+    let frame = CanFrame::new(id(raw, extended)?, len > 8, false, false, &data)
+        .map_err(|e| format!("Invalid CAN frame: {e:?}"))?;
+    Ok((
+        time,
+        Frame {
+            time: 0,
+            bus,
+            dir,
+            frame,
+        },
+    ))
+}
+
 impl ImportExportProvider for SavvyCan {
     fn name(&self) -> &'static str {
         "SavvyCAN CSV"
@@ -12,15 +56,15 @@ impl ImportExportProvider for SavvyCan {
     }
     fn try_from_file(&self, input: &mut dyn BufRead, limits: BufferLimits) -> Result<Import> {
         let mut result = Import::new(limits);
-        let mut has_dir = None;
+        let mut layout = None;
         // SavvyCAN can export signed microseconds. The earliest row may occur
         // anywhere in the file, so apply one common offset after parsing.
         let mut timestamps = Vec::new();
         let mut origin = 0i64;
-        lines(input, |line| {
+        lines(input, |number, line| {
             let mut fields = line.split(',').map(|v| v.trim().trim_matches('"'));
-            let mut next = || fields.next().ok_or("Missing CSV field");
-            let Some(dir_column) = has_dir else {
+            let Some((has_dir, columns)) = layout else {
+                let mut next = || fields.next().ok_or("Missing CSV field");
                 if !next()?.eq_ignore_ascii_case("Time Stamp")
                     || !next()?.eq_ignore_ascii_case("ID")
                     || !next()?.eq_ignore_ascii_case("Extended")
@@ -35,37 +79,34 @@ impl ImportExportProvider for SavvyCan {
                 if !bus.eq_ignore_ascii_case("Bus") || !next()?.eq_ignore_ascii_case("LEN") {
                     return Err("Missing Bus or LEN column".into());
                 }
-                has_dir = Some(dir);
+                layout = Some((dir, fields.take_while(|v| !v.is_empty()).count()));
                 return Ok(());
             };
-            let time = next()?
-                .parse::<i64>()
-                .map_err(|_| "Invalid microsecond timestamp")?;
-            origin = origin.min(time);
-            timestamps.push(time);
-            let raw = next()?;
-            let extended = match next()?.to_ascii_lowercase().as_str() {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                _ => return Err("Invalid Extended flag".into()),
-            };
-            let dir = if dir_column {
-                direction(next()?)?
-            } else {
-                "RX"
-            };
-            let bus = next()?.parse().map_err(err)?;
-            let len = next()?.parse().map_err(err)?;
-            let data = payload(fields, len)?;
-            let frame = CanFrame::new(id(raw, extended)?, len > 8, false, false, &data)
-                .map_err(|e| format!("Invalid CAN frame: {e:?}"))?;
-            result.add(Frame {
-                time: 0,
-                bus,
-                dir,
-                frame,
-            })
+            match parse_row(fields, has_dir, columns) {
+                Ok((time, frame)) => {
+                    // Capacity errors must still stop the import. Only accepted
+                    // rows contribute to the timestamp offset and ordering.
+                    result.add(frame)?;
+                    timestamps.push(time);
+                    origin = origin.min(time);
+                }
+                Err(reason) => {
+                    result.skipped += 1;
+                    result
+                        .first_issue
+                        .get_or_insert_with(|| format!("Line {number}: {reason}"));
+                }
+            }
+            Ok(())
         })?;
+        if result.frames.is_empty() {
+            if let Some(reason) = result.first_issue {
+                return Err(format!("No valid CAN frames. {reason}"));
+            }
+            if layout.is_some() {
+                return Ok(result);
+            }
+        }
         for (row, timestamp) in result.frames.iter_mut().zip(timestamps) {
             row.time = timestamp.abs_diff(origin);
         }

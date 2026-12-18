@@ -123,6 +123,7 @@ const validParent = (n, p) =>
   childTypes(p, n.id).includes(n.type) && (!['ISO-TP', 'J1939-TP'].includes(n.type) || !n.fd || p.fd);
 function status(msg, bad = false) {
   q('status').textContent = msg;
+  q('status').title = msg;
   q('status').className = bad ? 'err' : '';
 }
 function showUpdate(update) {
@@ -220,12 +221,17 @@ async function changeFile(action, extension) {
       return;
     }
     if (action === 'import_capture') {
+      if (v.rows === 0) {
+        status(v.file + ' · Header only, no CAN frames to import');
+        return;
+      }
       selection = v.imported;
       dirty = true;
       expanded = null;
       state(v, true);
-      const skipped = v.skipped ? ' · ' + v.skipped.toLocaleString() + ' unsupported records skipped' : '';
-      status(v.file + ' · ' + v.rows.toLocaleString() + ' frames imported' + skipped, !!v.skipped);
+      const skipped = v.skipped ? ' · ' + v.skipped.toLocaleString() + ' skipped' : '';
+      const issue = v.first_issue ? ' · ' + v.first_issue : '';
+      status(v.rows.toLocaleString() + ' frames imported' + skipped + issue + ' · ' + v.file, !!v.skipped);
       return;
     }
     if (action === 'save_log' || action === 'export_capture') {

@@ -63,6 +63,7 @@ pub struct Import {
     pub limits: BufferLimits,
     pub frames: Vec<Frame>,
     pub skipped: usize,
+    pub first_issue: Option<String>,
 }
 impl Import {
     fn new(limits: BufferLimits) -> Self {
@@ -70,6 +71,7 @@ impl Import {
             limits,
             frames: Vec::new(),
             skipped: 0,
+            first_issue: None,
         }
     }
     fn add(&mut self, row: Frame) -> Result<()> {
@@ -143,13 +145,16 @@ fn payload<'a>(mut fields: impl Iterator<Item = &'a str>, len: usize) -> Result<
         return Err("CAN payload exceeds 64 bytes".into());
     }
     (0..len)
-        .map(|_| {
-            let byte = fields.next().ok_or("Truncated payload")?;
+        .map(|index| {
+            let byte = fields
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("Missing data byte {} of {len}", index + 1))?;
             u8::from_str_radix(byte, 16).map_err(|_| format!("Invalid data byte {byte}"))
         })
         .collect()
 }
-fn lines(input: &mut dyn BufRead, mut parse: impl FnMut(&str) -> Result<()>) -> Result<()> {
+fn lines(input: &mut dyn BufRead, mut parse: impl FnMut(usize, &str) -> Result<()>) -> Result<()> {
     let mut line = Vec::new();
     for number in 1usize.. {
         line.clear();
@@ -167,7 +172,7 @@ fn lines(input: &mut dyn BufRead, mut parse: impl FnMut(&str) -> Result<()>) -> 
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_start_matches('\u{feff}').trim();
         if !text.is_empty() {
-            parse(text).map_err(|e| format!("Line {number}: {e}"))?;
+            parse(number, text).map_err(|e| format!("Line {number}: {e}"))?;
         }
     }
     Ok(())
