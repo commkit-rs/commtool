@@ -2,7 +2,7 @@
 use crate::{
     Result,
     config::{Kind, Layer, bytes, hex},
-    kwp, obd, uds,
+    j1939, kwp, obd, uds,
 };
 use serde_json::{Value, json};
 
@@ -107,7 +107,8 @@ pub fn protocol(args: &Value) -> Result<Kind> {
         Some(p) if p == "UDS" => Ok(Kind::Uds),
         Some(p) if p == "KWP2000" => Ok(Kind::Kwp),
         Some(p) if p == "OBD-II" => Ok(Kind::Obd),
-        _ => Err("Expected UDS, KWP2000 or OBD-II".into()),
+        Some(p) if p == "J1939" => Ok(Kind::J1939),
+        _ => Err("Expected UDS, KWP2000, OBD-II or J1939".into()),
     }
 }
 fn specs(kind: Kind) -> &'static [ServiceSpec] {
@@ -120,6 +121,9 @@ fn specs(kind: Kind) -> &'static [ServiceSpec] {
 }
 
 pub fn editor_catalog(kind: Kind) -> Value {
+    if kind == Kind::J1939 {
+        return j1939::catalog(true);
+    }
     Value::Array(
         specs(kind)
             .iter()
@@ -132,6 +136,9 @@ pub fn editor_catalog(kind: Kind) -> Value {
 }
 
 pub fn catalog(kind: Kind) -> Value {
+    if kind == Kind::J1939 {
+        return j1939::catalog(false);
+    }
     Value::Array(
         specs(kind)
             .iter()
@@ -159,6 +166,10 @@ pub fn describe_services(args: &Value) -> Result<Value> {
     let Some(sid) = args["service"].as_str() else {
         return Ok(catalog(kind));
     };
+    if kind == Kind::J1939 {
+        let s = j1939::descriptor(sid)?;
+        return Ok(json!({"service":j1939::id(s.pgn),"name":s.name,"fields":[]}));
+    }
     let service = descriptor(kind, sid)?;
     let fields = service
         .fields
@@ -184,6 +195,12 @@ fn dispatch(kind: Kind, data: &[u8], reply: Option<&[u8]>) -> Result<bool> {
 }
 
 pub fn encode(kind: Kind, sid: &str, fields: &Value) -> Result<Vec<u8>> {
+    if kind == Kind::J1939 {
+        if fields.as_array().is_none_or(|a| !a.is_empty()) {
+            return Err("J1939 PGN requests take no fields".into());
+        }
+        return Ok(j1939::descriptor(sid)?.request().to_vec());
+    }
     let service = descriptor(kind, sid)?;
     let values = fields
         .as_array()
@@ -217,6 +234,11 @@ pub fn encode(kind: Kind, sid: &str, fields: &Value) -> Result<Vec<u8>> {
 }
 
 pub fn request_fields(kind: Kind, data: &[u8]) -> Result<Value> {
+    if kind == Kind::J1939 {
+        let pg = j1939::requested(data)?;
+        j1939::descriptor(&j1939::id(pg))?;
+        return Ok(json!([]));
+    }
     let service = specs(kind)
         .iter()
         .find(|s| Some(&s.sid) == data.first())
@@ -249,6 +271,7 @@ pub struct Exchange {
     pub data: Vec<u8>,
     pub typed: bool,
     pub periodic: bool,
+    pub requested: Option<commkit_diag_sae_j1939::Pgn>,
     suppressed: bool,
     pending: bool,
     deadline: u64,
@@ -260,7 +283,14 @@ impl Exchange {
         if data.is_empty() {
             return Err("Empty diagnostic request".into());
         }
-        let validation = dispatch(kind, &data, None);
+        let requested = (kind == Kind::J1939)
+            .then(|| j1939::requested(&data))
+            .transpose()?;
+        let validation = if requested.is_some() {
+            Ok(false)
+        } else {
+            dispatch(kind, &data, None)
+        };
         let suppressed = if typed {
             validation?
         } else {
@@ -274,6 +304,7 @@ impl Exchange {
             typed,
             periodic,
             suppressed,
+            requested,
             pending: false,
             deadline: 0,
             limit: 0,
@@ -284,6 +315,12 @@ impl Exchange {
         self.deadline = self
             .limit
             .min(at + u64::from(cfg.no_response_timeout_ms) * 1000);
+    }
+    pub fn responding(&mut self, pg: commkit_diag_sae_j1939::Pgn) {
+        if self.deadline != 0 && self.requested == Some(pg) {
+            self.deadline = self.limit;
+            self.pending = true;
+        }
     }
     pub fn expired(&self, at: u64) -> Option<&'static str> {
         if self.deadline == 0 || at < self.deadline {
@@ -298,9 +335,21 @@ impl Exchange {
         })
     }
     // Ignore unrelated traffic. NRC 78 never moves the absolute deadline.
-    pub fn accept(&mut self, reply: &[u8]) -> Option<&'static str> {
+    pub fn accept(&mut self, reply: &[u8], local: Option<u8>) -> Option<&'static str> {
         if self.deadline == 0 {
             return None;
+        }
+        if let Some(pg) = self.requested {
+            use commkit_diag_sae_j1939::{
+                Pgn,
+                diagnostic::{Ack, response},
+            };
+            return match response(pg, local?, reply) {
+                Ok(Some(Ack::Positive)) => Some("positive"),
+                Ok(Some(_)) => Some("negative"),
+                Err(_) if Pgn::split(reply).is_ok_and(|(p, _)| p == pg) => Some("invalid"),
+                _ => None,
+            };
         }
         let sid = self.data[0];
         let escape = self.kind == Kind::Kwp && sid == 0x80;
@@ -349,6 +398,13 @@ impl Exchange {
         Some("positive")
     }
     pub fn result(&self, status: &str, reply: &[u8]) -> Value {
+        if let Some(pg) = self.requested {
+            let mut result = json!({"request":self.id,"status":status,"data":hex(reply),"periodic":false,"pgn":j1939::id(pg)});
+            if !reply.is_empty() {
+                result["decoded"] = j1939::analyze(reply)
+            }
+            return result;
+        }
         let mut result = json!({"request":self.id,"status":status,"data":hex(reply),"periodic":self.periodic,
             "sid":format!("{:02X}", self.data[0])});
         if self.kind == Kind::Obd && !reply.is_empty() {

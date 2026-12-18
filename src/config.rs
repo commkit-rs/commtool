@@ -11,6 +11,9 @@ pub enum Kind {
     Uart,
     #[serde(rename = "ISO-TP")]
     Iso,
+    #[serde(rename = "J1939-TP")]
+    J1939Tp,
+    J1939,
     #[serde(rename = "COBS")]
     Cobs,
     Terminal,
@@ -23,7 +26,7 @@ pub enum Kind {
 }
 impl Kind {
     pub fn diagnostic(self) -> bool {
-        matches!(self, Self::Uds | Self::Kwp | Self::Obd)
+        matches!(self, Self::Uds | Self::Kwp | Self::Obd | Self::J1939)
     }
 }
 
@@ -42,6 +45,8 @@ pub struct Layer {
     pub rate: u32,
     pub fd: bool,
     pub data_rate: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub broadcast: bool,
     pub tx: String,
     pub rx: String,
     pub filters: Option<Vec<Filter>>,
@@ -78,6 +83,7 @@ impl Default for Layer {
             fd: false,
             data_rate: 2000000,
             filters: None,
+            broadcast: false,
             tx: "7E0".into(),
             rx: "7E8".into(),
             no_response_timeout_ms: 150,
@@ -171,6 +177,20 @@ impl Workspace {
             layer = self.get(&layer.parent)?;
         }
     }
+    fn can_parent(&self, transport: &Layer) -> Result<&Layer> {
+        let bus = self.get(&transport.parent)?;
+        if bus.kind != Kind::Can {
+            return Err(format!("{} requires a CAN interface", transport.name));
+        }
+        // FD on the interface permits both formats. Each transport selects its own.
+        if transport.fd && !bus.fd {
+            return Err(format!(
+                "{} requires CAN FD. Select Classic CAN or enable FD on {}.",
+                transport.name, bus.name
+            ));
+        }
+        Ok(bus)
+    }
     pub fn validate(&self) -> Result<()> {
         use Kind::*;
         if self.version != 1
@@ -213,7 +233,9 @@ impl Workspace {
                     !seen.insert(c)
                         || match c {
                             Column::Layer => !mixed,
-                            Column::Id => !mixed && !matches!(kind, Some(Can | Uds | Kwp | Obd)),
+                            Column::Id => {
+                                !mixed && !matches!(kind, Some(Can | Uds | Kwp | Obd | J1939))
+                            }
                             Column::Pid | Column::Value => kind != Some(Obd),
                             Column::Service => !kind.is_some_and(Kind::diagnostic),
                             _ => false,
@@ -226,7 +248,11 @@ impl Workspace {
         let mut interfaces = HashSet::new();
         let mut devices = BTreeMap::new();
         let mut routes = HashSet::new();
+        let mut j1939 = HashSet::new();
         for l in &self.nodes {
+            if l.broadcast && l.kind != J1939Tp {
+                return Err("Broadcast mode requires J1939-TP".into());
+            }
             if l.terminal.is_some() && l.kind != Terminal {
                 return Err("Only a terminal accepts terminal settings".into());
             }
@@ -256,21 +282,13 @@ impl Workspace {
                     if addr.is_empty()
                         || !matches!(
                             (provider, l.kind),
-                            ("virtual-can", Can)
-                                | ("virtual-board", Can | Uart)
-                                | ("virtual-uart", Uart)
-                                | ("uart", Uart)
-                                | ("socketcan" | "peak-can" | "j2534" | "log", Can)
+                            ("uart", Uart) | ("socketcan" | "peak-can" | "j2534" | "log", Can)
                         )
                     {
                         return Err("Incompatible interface provider".into());
                     }
                     let valid = match provider {
                         "log" => l.passive && l.interface.is_empty(),
-                        "virtual-board" => matches!(
-                            (l.kind, l.interface.as_str()),
-                            (Can, "can0" | "can1" | "can2") | (Uart, "uart")
-                        ),
                         "j2534" => matches!(l.interface.as_str(), "" | "3/11"),
                         "peak-can" if addr.starts_with("guid:") => l
                             .interface
@@ -289,17 +307,15 @@ impl Workspace {
                         return Err("Invalid CAN FD data rate".into());
                     }
                 }
+                J1939Tp => {
+                    let bus = self.can_parent(l)?;
+                    let (local, peer) = crate::j1939::addresses(l)?;
+                    if !bus.passive && !l.passive && !j1939.insert((&l.parent, local, peer, l.fd)) {
+                        return Err("Duplicate active J1939 address pair".into());
+                    }
+                }
                 Iso => {
-                    let bus = self.get(&l.parent)?;
-                    if bus.kind != Can {
-                        return Err("ISO-TP requires CAN".into());
-                    }
-                    if l.fd && !bus.fd {
-                        return Err(format!(
-                            "{} requires CAN FD. Select Classic CAN or enable FD on {}.",
-                            l.name, bus.name
-                        ));
-                    }
+                    let bus = self.can_parent(l)?;
                     let (tx, rx) = (can_id(&l.tx)?, can_id(&l.rx)?);
                     if tx == rx {
                         return Err("TX and RX IDs must differ".into());
@@ -327,8 +343,13 @@ impl Workspace {
                         l.terminal.unwrap_or_default().validate()?;
                     }
                 }
-                Uds | Kwp | Obd => {
-                    if !matches!(self.get(&l.parent)?.kind, Iso | Cobs) {
+                Uds | Kwp | Obd | J1939 => {
+                    let parent = self.get(&l.parent)?.kind;
+                    if l.kind == J1939 {
+                        if parent != J1939Tp {
+                            return Err("J1939 diagnostics require J1939-TP".into());
+                        }
+                    } else if !matches!(parent, Iso | Cobs) {
                         return Err("Diagnostics require an ISO-TP or COBS transport".into());
                     }
                     if [l.no_response_timeout_ms, l.timeout_ms]
@@ -337,7 +358,7 @@ impl Workspace {
                     {
                         return Err("Check diagnostic timeouts".into());
                     }
-                    if l.kind != Obd
+                    if matches!(l.kind, Uds | Kwp)
                         && (!(1..=3600000).contains(&l.interval)
                             || bytes(l.tester_present())?.is_empty())
                     {
@@ -360,9 +381,6 @@ impl Workspace {
             }
         }
         Ok(())
-    }
-    pub fn demo() -> Self {
-        serde_json::from_str(include_str!("../examples/Bench.ctcfg")).expect("built-in workspace")
     }
 }
 

@@ -5,16 +5,16 @@
 Open **IPC** in the desktop toolbar, choose a name and click **Start IPC**. You can also start a session from a terminal.
 
 ```sh
-commtool --gui --ipc bench --demo
+commtool --gui --ipc bench
 ```
 
-Omit `--gui` for a headless host. Omit `--demo` for an empty workspace or use `--config bench.ctcfg` to load a saved stack. Saved interfaces start disconnected. The demo connects virtual devices.
+Omit `--gui` for a headless host. Use `--config <file.ctcfg>` to load a saved stack. Saved interfaces start disconnected.
 
 The host owns the hardware, configuration, tester present timers and trace. Clients can come and go. Closing a client releases its monitors and waits. **Stop IPC** disconnects clients and keeps the GUI running. Any client with access to the endpoint can change the workspace and transmit.
 
 ## Connect from another program
 
-Run `python examples/bench.py bench` against the demo. [The example](examples/bench.py) uses only the Python standard library. It temporarily changes the raw CAN filters, works at all three layers and restores the original filters.
+The following snippet uses the [IPC session helper](examples/bench.py). It sends requests to a connected transport named `t` and a diagnostic layer named `d`. Use the layer IDs from your workspace.
 
 ```python
 from examples.bench import session
@@ -71,19 +71,16 @@ Changes affect the shared interface and preserve ongoing requests. Pass the late
 
 ## Build a stack
 
-Read `workspace_state` and `devices`. Use a device's `id` as `device` and its port's `key` as `interface`. In an empty session, the following calls configure a virtual CAN FD interface with a Classic CAN ISO-TP channel.
+Read `workspace_state` and `devices`. Use a device's `id` as `device` and its port's `key` as `interface`. For example, to use Classic CAN ISO-TP on an FD-capable interface, send these calls in order. Replace the device ID and port key with the values from discovery and choose rates and CAN IDs appropriate for your network.
 
-```python
-with session("bench") as call:
-    call("interface_configure", layer="bus", type="CAN", device="virtual-can:1",
-         rate=500000, fd=True, data_rate=2000000)
-    call("transport_configure", layer="tp", type="ISO-TP", parent="bus",
-         tx="7E0", rx="7E8", fd=False)
-    call("diagnostic_configure", layer="ecu", type="UDS", parent="tp")
-    call("interface_connect", layer="bus")
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"interface_configure","params":{"layer":"bus","type":"CAN","device":"<device ID>","interface":"<port key>","rate":500000,"fd":true,"data_rate":2000000}}
+{"jsonrpc":"2.0","id":2,"method":"transport_configure","params":{"layer":"tp","type":"ISO-TP","parent":"bus","tx":"7E0","rx":"7E8","fd":false}}
+{"jsonrpc":"2.0","id":3,"method":"diagnostic_configure","params":{"layer":"ecu","type":"UDS","parent":"tp"}}
+{"jsonrpc":"2.0","id":4,"method":"interface_connect","params":{"layer":"bus"}}
 ```
 
-Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. CAN supports ISO-TP. UART supports one COBS channel and one Terminal. Both transports accept multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot per transport. Tester present defaults to "3E 00" for UDS and "3E" for KWP2000. Explicit messages in existing workspaces are preserved.
+Calls with an existing layer ID patch its settings. Physical changes require a reconnect. Use `device_connect` for all configured ports of a device. A passive ancestor makes its children receive-only. CAN supports ISO-TP and J1939-TP. Each transport selects its own frame format. J1939-TP accepts J1939 diagnostic layers. UART supports one COBS channel and one Terminal. ISO-TP and COBS accept multiple UDS, KWP2000 and OBD-II layers. They observe the same messages and share one request slot per transport. Tester present defaults to "3E 00" for UDS and "3E" for KWP2000. Explicit messages in existing workspaces are preserved.
 
 - `layer_status` shows settings, connectivity, effective passive mode, and the latest trace cursor.
 - `layer_remove` removes one layer. Set `cascade` to remove its descendants and clean up loggers.
@@ -116,9 +113,8 @@ with session("bench") as call:
 | `tester_present` | Set `enabled` to start or stop the diagnostic layer's periodic message. Configure `message`, `interval`, `no_response_timeout_ms`, and `timeout_ms` with `diagnostic_configure`. |
 | `trace_read`, `trace_inspect` | Filter by `layers`, direction, CAN ID, prefix, or request. Page in sequence order with `cursor` as `after`, check `lost`, and inspect a `seq` for backing frames. |
 | `can_monitor` | Set `action` to `open`, `read`, `pause`, `play`, `learn`, `stop`, `clear` or `close`. Each connection has independent monitor state. |
-| `virtual_receive` | Inject a frame or UART bytes on a connected virtual interface. |
 
-OBD-II replies and trace events include a `decoded` object. For example, on the virtual channel above, read engine speed in rpm with
+OBD-II replies and trace events include a `decoded` object. For example, on the connected ISO-TP channel above, read engine speed in rpm with
 
 ```python
 with session("bench") as call:

@@ -1,5 +1,4 @@
 //! Keep a copy of the exact filters emitted by commkit's reduction pass.
-//! This is also the software receive gate for virtual interfaces.
 use crate::{
     Result,
     config::{Layer, Workspace, can_id, id_text},
@@ -60,6 +59,26 @@ impl Bank {
         };
         bank.register(&root.id, raw)?;
         for n in ws.children(&root.id) {
+            if n.kind == crate::config::Kind::J1939Tp {
+                let (local, peer) = crate::j1939::addresses(n)?;
+                let mut filters = Vec::new();
+                for addr in [Some(peer), (root.passive || n.passive).then_some(local)]
+                    .into_iter()
+                    .flatten()
+                {
+                    filters.push(Filter::masked(
+                        commkit_link_can::CanId::Extended(addr.into()),
+                        0xff,
+                    ));
+                    if n.fd {
+                        filters.push(Filter::exact(commkit_link_can::CanId::Standard(
+                            addr.into(),
+                        )))
+                    }
+                }
+                bank.register(&n.id, filters)?;
+                continue;
+            }
             let mut filters = vec![Filter::exact(can_id(&n.rx)?)];
             if root.passive || n.passive {
                 filters.push(Filter::exact(can_id(&n.tx)?))

@@ -31,7 +31,7 @@ fn respond(client: &Client, msg: Value, cancelled: &AtomicBool) -> Option<Value>
                 })
                 .unwrap_or("2025-06-18");
             json!({"protocolVersion":version,"serverInfo":{"name":"commtool","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}},
-                "instructions":"Inspect workspace_state and devices. Use interface_configure, transport_configure, diagnostic_configure in parent order, then interface_connect on the root. For a UART console use terminal_configure, terminal_read, terminal_wait, terminal_write and terminal_key. Use filters_configure on CAN and filters to inspect effective subscriptions. Use send and receive for raw traffic, or diagnostic_request for one matched reply. For a software-only bench use virtual-can:1 or virtual-uart:1. Hardware writes require an active connected stack."})
+                "instructions":"Inspect workspace_state and devices. Use interface_configure, transport_configure, diagnostic_configure in parent order, then interface_connect on the root. For a UART console use terminal_configure, terminal_read, terminal_wait, terminal_write and terminal_key. Use filters_configure on CAN and filters to inspect effective subscriptions. Use send and receive for raw traffic, or diagnostic_request for one matched reply. Hardware writes require an active connected stack."})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":&*tools::TOOLS}),

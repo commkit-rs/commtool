@@ -17,6 +17,7 @@ mod desktop;
 #[cfg(feature = "desktop")]
 mod formats;
 mod ipc;
+mod j1939;
 #[cfg(feature = "desktop")]
 mod logfile;
 mod mcp;
@@ -39,13 +40,13 @@ fn read_workspace(path: &Path) -> Result<Value> {
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
-    let (mut gui, mut mcp, mut demo, mut config) = (false, false, false, None);
+    let (mut gui, mut mcp, mut config) = (false, false, None);
     let (mut listen, mut attach) = (None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "commtool [--config <file.ctcfg> | --demo] [--mcp | --ipc <name>] [--gui]\ncommtool [--mcp] --attach <name>\ncommtool --list | --services [UDS|KWP2000|OBD-II] | --tools"
+                    "commtool [--config <file.ctcfg>] [--mcp | --ipc <name>] [--gui]\ncommtool [--mcp] --attach <name>\ncommtool --list | --services [UDS|KWP2000|OBD-II|J1939] | --tools"
                 );
                 return Ok(());
             }
@@ -72,14 +73,13 @@ fn run() -> Result<()> {
             "--attach" => attach = Some(args.next().ok_or("Expected a session name")?),
             "--mcp" => mcp = true,
             "--gui" => gui = true,
-            "--demo" => demo = true,
             "--config" => config = Some(args.next().ok_or("Expected a .ctcfg file")?),
             path if path.ends_with(".ctcfg") => config = Some(path.into()),
             _ => return Err(format!("Unknown argument: {a}")),
         }
     }
     if let Some(name) = attach {
-        if gui || config.is_some() || demo || listen.is_some() {
+        if gui || config.is_some() || listen.is_some() {
             return Err("Use --attach with an existing session, optionally with --mcp".into());
         }
         return ipc::attach(&name);
@@ -89,15 +89,10 @@ fn run() -> Result<()> {
     }
     let client = engine::Client::spawn();
     if let Some(file) = config {
-        if demo {
-            return Err("Choose --demo or --config".into());
-        }
         client.call(
             "workspace_load",
             json!({"workspace":read_workspace(Path::new(&file))?}),
         )?;
-    } else if demo {
-        client.call("demo", json!({}))?;
     }
     if let Some(name) = listen.as_deref()
         && !gui

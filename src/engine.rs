@@ -274,19 +274,26 @@ impl Engine {
         Ok(())
     }
     fn analyze_rows(&self, mut page: Value) -> Value {
-        let obd: Vec<_> = self
+        let decoded: Vec<_> = self
             .ws
             .nodes
             .iter()
-            .filter(|n| n.kind == Kind::Obd)
-            .map(|n| n.id.as_str())
+            .filter(|n| matches!(n.kind, Kind::Obd | Kind::J1939 | Kind::J1939Tp))
             .collect();
-        if obd.is_empty() {
+        if decoded.is_empty() {
             return page;
         }
         let annotate = |row: &mut Value| {
-            if row["id"].as_str().is_some_and(|id| obd.contains(&id)) {
-                crate::obd::annotate(row)
+            if let Some(layer) = decoded.iter().find(|n| row["id"] == n.id) {
+                if layer.kind == Kind::Obd {
+                    crate::obd::annotate(row)
+                } else if let Some(data) = row["data"]
+                    .as_str()
+                    .and_then(|s| bytes(s).ok())
+                    .filter(|b| !b.is_empty())
+                {
+                    row["decoded"] = crate::j1939::analyze(&data);
+                }
             }
         };
         if let Some(rows) = page.get_mut("events").and_then(Value::as_array_mut) {
@@ -353,13 +360,6 @@ impl Engine {
                 let ws =
                     serde_json::from_value(a["workspace"].clone()).map_err(|e| e.to_string())?;
                 self.configure(ws, method == "workspace_load")?;
-                Ok(self.state(None))
-            }
-            "demo" => {
-                self.configure(Workspace::demo(), true)?;
-                for i in 0..self.buses.len() {
-                    self.connect(i)?
-                }
                 Ok(self.state(None))
             }
             "device_connect" | "device_disconnect" => {
@@ -447,31 +447,11 @@ impl Engine {
                 Ok(page)
             }
             "send" => self.send(&a, None),
-            "virtual_receive" => {
-                let layer = self.ws.get(id)?;
-                if !layer.parent.is_empty()
-                    || (layer.kind == Kind::Can) != a.get("can_id").is_some()
-                {
-                    return Err("Select a virtual interface and provide can_id only for CAN".into());
-                }
-                let index = self.index(id)?;
-                let bus = &mut self.buses[index];
-                if !bus.online() || !bus.cfg.device.starts_with("virtual-") {
-                    return Err("Expected a connected virtual interface".into());
-                }
-                let p = bus.raw_packet(
-                    a["can_id"].as_str().unwrap_or(""),
-                    bytes(string(&a, "data")?)?,
-                )?;
-                let after = self.trace.seq();
-                bus.receive(&p, &mut self.trace);
-                Ok(json!({"received":true,"after":after,"latest":self.trace.seq()}))
-            }
             "tester_present" => {
                 let enabled = a["enabled"].as_bool().ok_or("Expected enabled flag")?;
                 let l = self.ws.get(id)?;
-                if l.kind == Kind::Obd {
-                    return Err("OBD-II does not use Tester Present".into());
+                if matches!(l.kind, Kind::Obd | Kind::J1939) {
+                    return Err("This protocol does not use Tester Present".into());
                 }
                 if !l.kind.diagnostic() {
                     return Err("Select a diagnostic client".into());
@@ -597,7 +577,7 @@ impl Client {
         let accepted = self.execute(move |engine| {
             engine.check_revision("send", &args)?;
             if diagnostic && !engine.ws.get(string(&args, "layer")?)?.kind.diagnostic() {
-                return Err("Select a UDS, KWP2000 or OBD-II layer".into());
+                return Err("Select a diagnostic layer".into());
             }
             engine.send(&args, Some(tx))
         })?;
@@ -638,6 +618,7 @@ impl Client {
             "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
             "services" => return diag::describe_services(&args),
             "editor_catalog" => return Ok(diag::editor_catalog(diag::protocol(&args)?)),
+            "j1939_decode" => return Ok(crate::j1939::analyze(&bytes(string(&args, "data")?)?)),
             "obd_decode" => return Ok(crate::obd::analyze(&bytes(string(&args, "data")?)?)),
             "request_fields" => {
                 let kind = diag::protocol(&args)?;

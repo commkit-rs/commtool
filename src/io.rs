@@ -4,7 +4,7 @@ use crate::{
 };
 use commkit::ByteTransfer;
 use commkit_hal_desktop::{
-    DeviceDescriptor, DeviceManager, InterfaceDescriptor, InterfaceKind, InterfaceLease, UartDevice,
+    DeviceDescriptor, DeviceManager, InterfaceKind, InterfaceLease, UartDevice,
 };
 #[cfg(any(windows, target_os = "linux"))]
 use commkit_link_can::CanDataLink;
@@ -87,27 +87,6 @@ pub fn discover(grouped: bool) -> Value {
         }
         Err(e) => errors.push(format!("J2534: {e}")),
     }
-    if grouped {
-        let mut interfaces = (0..3)
-            .map(|n| {
-                InterfaceDescriptor::new(
-                    format!("can{n}"),
-                    format!("CAN{n}"),
-                    InterfaceKind::Can { fd_capable: true },
-                )
-            })
-            .collect::<Vec<_>>();
-        interfaces.push(InterfaceDescriptor::new(
-            "uart",
-            "UART",
-            InterfaceKind::Uart,
-        ));
-        devices.push(describe(&DeviceDescriptor {
-            id: "virtual-board:1".into(),
-            name: "Virtual module 1".into(),
-            interfaces,
-        }));
-    }
     json!({"devices":devices,"errors":errors})
 }
 
@@ -167,7 +146,6 @@ impl Fault {
 type IoResult<T> = std::result::Result<T, Fault>;
 
 pub enum Port {
-    Virtual,
     #[cfg_attr(target_os = "macos", allow(dead_code))] // No native CAN adapter yet.
     Can(Box<dyn CanPort>),
     Uart(Box<dyn UartPort>),
@@ -232,9 +210,6 @@ impl Port {
         Ok((port, lease))
     }
     fn open_channel(l: &Layer, _lease: &Lease) -> Result<Self> {
-        if l.device.starts_with("virtual-") {
-            return Ok(Self::Virtual);
-        }
         if l.kind == Kind::Uart {
             let port = l
                 .device
@@ -275,7 +250,6 @@ impl Port {
     }
     pub fn send(&mut self, p: &Packet) -> IoResult<()> {
         match (self, p) {
-            (Self::Virtual, _) => Ok(()),
             (Self::Can(c), Packet::Frame(f)) => {
                 c.send_tracked(f).map_err(|e| Fault::Can("send", e))
             }
@@ -287,14 +261,12 @@ impl Port {
     }
     pub fn done(&mut self) -> IoResult<bool> {
         match self {
-            Self::Virtual => Ok(true),
             Self::Can(c) => c.poll_tx().map_err(|e| Fault::Can("confirmation", e)),
             Self::Uart(u) => u.poll_tx().map_err(|e| u.fault(e)),
         }
     }
     pub fn recv(&mut self) -> IoResult<Option<Packet>> {
         match self {
-            Self::Virtual => Ok(None),
             Self::Can(c) => c
                 .recv()
                 .map(|p| p.map(Packet::Frame))

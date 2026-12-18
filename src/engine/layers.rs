@@ -8,9 +8,10 @@ fn settings(kind: Kind) -> &'static [&'static str] {
         Kind::Can => &["device", "interface", "rate", "fd", "data_rate", "filters"],
         Kind::Uart => &["device", "interface", "rate"],
         Kind::Iso => &["parent", "tx", "rx", "fd"],
+        Kind::J1939Tp => &["parent", "tx", "rx", "fd", "broadcast"],
         Kind::Cobs => &["parent"],
         Kind::Terminal => &["parent", "terminal"],
-        Kind::Obd => &["parent", "no_response_timeout_ms", "timeout_ms"],
+        Kind::Obd | Kind::J1939 => &["parent", "no_response_timeout_ms", "timeout_ms"],
         Kind::Uds | Kind::Kwp => &[
             "parent",
             "no_response_timeout_ms",
@@ -96,14 +97,25 @@ impl Engine {
                 name: id.into(),
                 kind,
                 rate: if kind == Kind::Uart { 115200 } else { 500000 },
-                ..Layer::default()
+                ..match kind {
+                    Kind::J1939Tp => Layer {
+                        tx: "F9".into(),
+                        rx: "00".into(),
+                        ..Layer::default()
+                    },
+                    Kind::J1939 => Layer {
+                        no_response_timeout_ms: 1250,
+                        ..Layer::default()
+                    },
+                    _ => Layer::default(),
+                }
             }
         };
         let expected = match layer.kind {
             Kind::Can | Kind::Uart => "interface_configure",
-            Kind::Iso | Kind::Cobs => "transport_configure",
+            Kind::Iso | Kind::J1939Tp | Kind::Cobs => "transport_configure",
             Kind::Terminal => "terminal_configure",
-            Kind::Uds | Kind::Kwp | Kind::Obd => "diagnostic_configure",
+            Kind::Uds | Kind::Kwp | Kind::Obd | Kind::J1939 => "diagnostic_configure",
         };
         if method != expected || args.get("type").is_some_and(|t| *t != json!(layer.kind)) {
             return Err(format!(

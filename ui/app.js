@@ -28,7 +28,7 @@ const opt = (key, label, current) =>
   '<option value="' + esc(key) + '" ' + (key === current ? 'selected' : '') + '>' + esc(label) + '</option>';
 const num = 'type="number" min="1" max="3600000" step="1"';
 const catalogs = {};
-const standards = { UDS: 'ISO 14229-1', KWP2000: 'ISO 14230-3', 'OBD-II': 'SAE J1979' };
+const standards = { UDS: 'ISO 14229-1', KWP2000: 'ISO 14230-3', 'OBD-II': 'SAE J1979', J1939: 'SAE J1939-73' };
 const protocols = Object.keys(standards);
 const isDiagnostic = (n) => protocols.includes(n?.type);
 let ws = { name: '', nodes: [], logs: [] },
@@ -109,17 +109,18 @@ function badge(n) {
     '</span>'
   );
 }
-const isTransport = (n) => n?.type === 'ISO-TP' || n?.type === 'COBS';
+const isTransport = (n) => ['ISO-TP', 'J1939-TP', 'COBS'].includes(n?.type);
 function childTypes(parent, moving) {
-  if (isTransport(parent)) return protocols;
-  if (parent?.type === 'CAN') return ['ISO-TP'];
+  if (parent?.type === 'J1939-TP') return ['J1939'];
+  if (isTransport(parent)) return protocols.filter((type) => type !== 'J1939');
+  if (parent?.type === 'CAN') return ['ISO-TP', 'J1939-TP'];
   if (parent?.type === 'UART')
     return ['COBS', 'Terminal'].filter((type) =>
       !ws.nodes.some((n) => n.parent === parent.id && n.type === type && n.id !== moving));
   return [];
 }
 const validParent = (n, p) =>
-  childTypes(p, n.id).includes(n.type) && (n.type !== 'ISO-TP' || !n.fd || p.fd);
+  childTypes(p, n.id).includes(n.type) && (!['ISO-TP', 'J1939-TP'].includes(n.type) || !n.fd || p.fd);
 function status(msg, bad = false) {
   q('status').textContent = msg;
   q('status').className = bad ? 'err' : '';
@@ -200,7 +201,7 @@ async function commit(change, target = selection) {
 let fileBusy = false;
 async function changeFile(action, extension) {
   if (fileBusy) return;
-  const replace = ['load', 'load_log', 'demo'].includes(action);
+  const replace = ['load', 'load_log'].includes(action);
   if (
     replace &&
     (dirty || retained || live.some((b) => b.connected)) &&
@@ -237,15 +238,11 @@ async function changeFile(action, extension) {
       history = Object.create(null);
       termHistory.clear();
       tab = 'send';
-      selection = action === 'demo' ? 'd' : action === 'load_log' ? allTraffic.id : '';
+      selection = action === 'load_log' ? allTraffic.id : '';
     }
     dirty = false;
     state(v, true);
-    status(
-      action === 'demo'
-        ? 'Virtual devices connected'
-        : (action === 'save' ? 'Saved ' : 'Loaded ') + (v.file || ws.name + '.ctcfg'),
-    );
+    status((action === 'save' ? 'Saved ' : 'Loaded ') + (v.file || ws.name + '.ctcfg'));
   } catch (error) {
     if (!['import_capture', 'load_log', 'load'].includes(action)) throw error;
     status('Load failed', true);
@@ -504,7 +501,7 @@ function tree() {
     groups.get(n.device).push(n);
   }
   function deviceRow([id, roots]) {
-    if (!ws.device_names?.[id] && roots.length === 1 && !id.startsWith('virtual-board:'))
+    if (!ws.device_names?.[id] && roots.length === 1)
       return item(roots[0]);
     const connected = roots.filter((n) => connection(n)?.connected).length;
     return (
@@ -569,13 +566,13 @@ function heading() {
     ? interfaceAddress(n) +
       ' · ' +
       (n.type === 'UART' ? n.rate + ' 8N1' : (n.fd ? 'FD · ' : '') + n.rate / 1000 + ' kbit/s')
-    : n.type === 'ISO-TP'
+    : ['ISO-TP', 'J1939-TP'].includes(n.type)
       ? p.name + ' · ' + (n.fd ? 'CAN FD' : 'Classic CAN') + ' · ' + n.tx + ' ↔ ' + n.rx
       : isDiagnostic(n)
         ? node(p.parent).name +
           ' / ' +
           p.name +
-          (p.type === 'ISO-TP' ? (p.fd ? ' · CAN FD' : ' · Classic CAN') : '') +
+          (['ISO-TP', 'J1939-TP'].includes(p.type) ? (p.fd ? ' · CAN FD' : ' · Classic CAN') : '') +
           ' / ' +
           n.type
         : p.name + ' / ' + n.type;
@@ -716,6 +713,7 @@ function negativeResponse(data, source) {
   return { sid, reason: code + ' · ' + (names[parseInt(code, 16)] || 'Unknown') };
 }
 function diagnosticName(x, source = selected()) {
+  if (source.type === 'J1939') return x.decoded?.name || x.decoded?.warning || '';
   const sid = x.data.slice(0, 2);
   if (sid === '7F') {
     const nrc = negativeResponse(x.data, source);
@@ -728,6 +726,24 @@ function diagnosticName(x, source = selected()) {
 }
 function diagnosticDetails(e, source) {
   if (!isDiagnostic(source) || !['TX', 'RX'].includes(e.dir)) return '';
+  if (source.type === 'J1939') {
+    const d = e.decoded;
+    if (!d) return '';
+    const line = (label, value) =>
+      '<span class="small">' + esc(label) + '</span><span>' + esc(String(value)) + '</span>';
+    if (d.warning) return line('J1939', d.warning);
+    let details = line('PGN ' + d.pgn, d.name);
+    const { lamps, dtcs, ...values } = d.values || {};
+    for (const [name, lamp] of Object.entries(lamps || {}))
+      details += line(name, lamp.status + (lamp.flash === 'None' ? '' : ' · ' + lamp.flash + ' flash'));
+    if (dtcs?.length === 0) details += line('DTCs', 'None');
+    for (const dtc of dtcs || [])
+      details += line(dtc.legacy ? 'Legacy SPN bits ' + dtc.spn_bits : 'SPN ' + dtc.spn,
+        'FMI ' + dtc.fmi + ' · Occurrences ' + (dtc.occurrences ?? 'unavailable'));
+    for (const [key, value] of Object.entries(values))
+      details += line(key.replaceAll('_', ' '), typeof value === 'object' ? JSON.stringify(value) : value);
+    return details;
+  }
   const nrc = negativeResponse(e.data, source);
   if (source.type === 'OBD-II' && e.decoded && !nrc) {
     const d = e.decoded;
@@ -771,7 +787,7 @@ function columnLabels(n) {
         : n.type === 'OBD-II'
           ? { id: 'Mode', pid: 'PID / ID', service: 'Parameter', value: 'Value' }
           : isDiagnostic(n)
-            ? { id: 'SID', service: 'Service' }
+            ? { id: n.type === 'J1939' ? 'PGN' : 'SID', service: 'Service' }
             : {}),
     bytes: 'Bytes',
     hex: 'Data (hex)',
@@ -873,6 +889,7 @@ function trafficCell(key, e, source, noticeColumn) {
       return '<td class="label" title="' + text + '">' + text + '</td>';
     }
     case 'id':
+      if (e.decoded?.pgn) return '<td>' + esc(e.decoded.pgn) + '</td>';
       if (selected().type === 'OBD-II') return '<td>' + esc(e.decoded?.mode || '') + '</td>';
       return '<td>' + esc(e.can || (isDiagnostic(source) ? e.data.slice(0, 2) : '')) + '</td>';
     case 'service': {
@@ -915,7 +932,6 @@ function log(follow = false, scrollY = box.scrollTop) {
       '<div class="empty"><h2>Start a workspace</h2><span class="small">Connect an interface or open a saved configuration.</span><div class="flex">' +
       act('add', 'Add interface', 'accent') +
       act('load', 'Open .ctcfg') +
-      act('demo', 'Open virtual bench') +
       '</div></div>';
     q('count').textContent = 'No interfaces';
     jumpToLatest.hidden = true;
@@ -1055,19 +1071,12 @@ async function expand(row) {
 }
 function draft() {
   const n = selected();
-  const virtual = root(n)?.device?.startsWith('virtual-');
   return (drafts[n.type + ':' + n.id] ??= {
-    sid: 'raw',
-    manual: virtual ? ({ KWP2000: '21 01', 'OBD-II': '01 0C' }[n.type] || '22 69 6A') : '',
+    sid: n.type === 'J1939' ? 'FECA' : 'raw',
+    manual: '',
     values: {},
-    data: !virtual
-      ? ''
-      : n.type === 'CAN'
-        ? '03 22 69 6A CC CC CC CC'
-        : n.type === 'UART'
-          ? '04 22 69 6A 00'
-          : '22 69 6A',
-    can: ws.nodes.find((t) => t.parent === n.id && t.tx)?.tx || (virtual ? '18DA10F9' : ''),
+    data: '',
+    can: ws.nodes.find((t) => t.parent === n.id && t.type === 'ISO-TP')?.tx || '',
     index: -1,
   });
 }
@@ -1108,7 +1117,7 @@ function editor() {
   }
   const d = draft(),
     diagnostic = isDiagnostic(n),
-    supportsTester = diagnostic && n.type !== 'OBD-II',
+    supportsTester = diagnostic && !['OBD-II', 'J1939'].includes(n.type),
     can = n.type === 'CAN',
     label = diagnostic
       ? 'Send request'
@@ -1134,7 +1143,7 @@ function editor() {
     s +=
       '<div class="fields">' +
       (can ? field('CAN ID (hex)', 'canid', d.can, 'short', 'maxlength="10"') : '') +
-      field(can ? 'CAN data (hex)' : 'Data (hex)', 'rawdata', d.data, 'fill') +
+      field(can ? 'CAN data (hex)' : n.type === 'J1939-TP' ? 'PGN (3 bytes LE) + data (hex)' : 'Data (hex)', 'rawdata', d.data, 'fill') +
       act('send', 'Send', 'accent') +
       '</div>';
   } else if (supportsTester && tab === 'tester') {
@@ -1153,14 +1162,14 @@ function editor() {
     s +=
       '<div class="args ' +
       (count > 2 ? 'many' : '') +
-      '"><label class="service">' + (n.type === 'OBD-II' ? 'Mode' : 'Service') +
+      '"><label class="service">' + (n.type === 'OBD-II' ? 'Mode' : n.type === 'J1939' ? 'Request PGN' : 'Service') +
       '<select id="service">' +
       opt('raw', 'Manual entry', d.sid) +
       catalogs[n.type].map((a) => opt(a.sid, a.sid + '  ' + a.name, d.sid)).join('') +
       '</select></label>';
     s +=
       d.sid === 'raw'
-        ? field('Request (hex)', 'manual', d.manual, 'fill')
+        ? field(n.type === 'J1939' ? '00 EA 00 + PGN (3 bytes LE)' : 'Request (hex)', 'manual', d.manual, 'fill')
         : '<div class="argfields" style="--count:' +
           count +
           '">' +
@@ -1222,24 +1231,22 @@ function updateTimer() {
   if (send) send.disabled = !active(n) || ch?.can_send === false;
   const start = q('send').querySelector('[data-do=start]');
   if (start) start.disabled = !active(n);
-  const virtual = root(n)?.device?.startsWith('virtual-');
   el('connection').classList.toggle('err', !!link?.error);
   el('connection').textContent = n.sources
     ? ''
     : imported(n) ? 'Imported · Passive'
-    : (virtual ? 'Virtual · ' : '') +
-      (link?.recovering
-        ? 'Recovering · ' + link.error
-        : link?.error ||
-          (!link?.connected
-            ? 'Disconnected'
-            : passive(n)
-              ? 'Passive · TX disabled'
-              : ch?.queued
-                ? 'Queued behind Tester Present'
-                : ch?.request
-                  ? 'Waiting for reply'
-                  : 'Connected'));
+    : link?.recovering
+      ? 'Recovering · ' + link.error
+      : link?.error ||
+        (!link?.connected
+          ? 'Disconnected'
+          : passive(n)
+            ? 'Passive · TX disabled'
+            : ch?.queued
+              ? 'Queued behind Tester Present'
+              : ch?.request
+                ? 'Waiting for reply'
+                : 'Connected');
 }
 function render() {
   tree();
@@ -1367,7 +1374,7 @@ async function duplicate(row) {
     d = draft();
   tab = 'send';
   if (isDiagnostic(n)) {
-    const sid = e.data.slice(0, 2);
+    const sid = n.type === 'J1939' ? e.decoded?.requested : e.data.slice(0, 2);
     const values = e.dir === 'TX' && find(sid)
       ? await rpc('request_fields', { protocol: n.type, data: e.data })
       : null;
@@ -1452,30 +1459,11 @@ function inWorkspace(device, port) {
 async function addInterface(preselected = '') {
   const info = await rpc('devices');
   devices = info.devices;
-  const module = devices.find((d) => d.id === 'virtual-board:1');
-  if (module) {
-    const ids = new Set(ws.nodes.filter((n) => n.device?.startsWith('virtual-board:')).map((n) => n.device));
-    let index = 1;
-    while (ids.has('virtual-board:' + index)) index++;
-    ids.add('virtual-board:' + index);
-    ids.delete(module.id);
-    for (const id of ids)
-      devices.push({ ...module, id, label: ws.device_names?.[id] || 'Virtual module ' + id.slice(14) });
-  }
-  for (const [type, prefix] of [
-    ['CAN', 'virtual-can'],
-    ['UART', 'virtual-uart'],
-  ]) {
-    let idx = 1;
-    while (deviceRoots(prefix + ':' + idx).length) idx++;
-    const name = 'Virtual ' + type + ' ' + idx;
-    devices.push({ id: prefix + ':' + idx, label: name, interfaces: [{ type, key: '', name }] });
-  }
   const serial = devices.filter((d) => d.id.startsWith('uart:'));
   devices = devices.filter((d) => d.interfaces.some((port) => !inWorkspace(d, port)));
   if (preselected && !devices.some((d) => d.id === preselected))
     throw Error('No additional interfaces are available on this device.');
-  const initial = preselected || devices[0].id;
+  const initial = preselected || devices[0]?.id || 'uart:';
   const options = devices
     .filter((d) => !d.id.startsWith('uart:'))
     .map((d) => opt(d.id, d.label, initial))
@@ -1612,6 +1600,7 @@ async function addSelectedPorts(dev, name) {
   status('Added ' + ports.map((p) => p.name).join(', ') + '. Connect when ready.');
 }
 function addresses(n, bus) {
+  const j1939 = n.type === 'J1939-TP';
   return (
     '<label>CAN frame format<select id="isofmt">' +
     opt('classic', 'Classic CAN · 8 bytes', n.fd ? 'fd' : 'classic') +
@@ -1622,9 +1611,12 @@ function addresses(n, bus) {
     (bus.fd ? '' : ' (requires FD interface)') +
     '</option></select></label>' +
     '<div class="fields">' +
-    field('TX CAN ID', 'tx', n.tx, 'fill') +
-    field('RX CAN ID', 'rx', n.rx, 'fill') +
-    '</div><span class="small">Use 1–3 hex digits for standard IDs and 4–8 for extended IDs.</span>'
+    field(j1939 ? 'Local address (hex)' : 'TX CAN ID', 'tx', n.tx, 'fill') +
+    field(j1939 ? 'Peer address (hex)' : 'RX CAN ID', 'rx', n.rx, 'fill') +
+    '</div><span class="small">' +
+    (j1939 ? 'Use assigned addresses 00–FD. No automatic address claim. Classic uses J1939-21 even on an FD bus. Select FD for J1939-22.'
+      : 'Use 1–3 hex digits for standard IDs and 4–8 for extended IDs.') + '</span>' +
+    (j1939 ? check('broadcast', 'Broadcast raw transport sends (diagnostics stay directed)', n.broadcast) : '')
   );
 }
 function addChild(type) {
@@ -1636,6 +1628,7 @@ function addChild(type) {
     nameField(type) +
       '<input type="hidden" id="childType" value="' + type + '" data-parent="' + parent.id + '">' +
       (type === 'Terminal' ? terminalFields() : '') +
+      (type === 'J1939-TP' ? addresses({ type, tx: 'F9', rx: '00' }, parent) : '') +
       (type === 'ISO-TP' ? addresses({ tx: '7E0', rx: '7E8' }, parent) : '') +
       (imported(parent) ? '<span class="small">Passive · Decode existing traffic</span>' : check('monitor', 'Passive')),
     'Add',
@@ -1673,13 +1666,13 @@ function config() {
         .map((p) => opt(p.id, p.name, n.parent))
         .join('') +
       '</select></label>';
-    if (n.type === 'ISO-TP') s += addresses(n, node(n.parent));
+    if (['ISO-TP', 'J1939-TP'].includes(n.type)) s += addresses(n, node(n.parent));
     if (n.type === 'Terminal') s += terminalFields(n.terminal);
     if (isDiagnostic(n))
       s +=
         field('no_response_timeout_ms', 'noms', n.no_response_timeout_ms, '', num) +
         field('timeout_ms', 'maxms', n.timeout_ms, '', num);
-    if (isDiagnostic(n) && n.type !== 'OBD-II')
+    if (isDiagnostic(n) && !['OBD-II', 'J1939'].includes(n.type))
       s +=
         field('Tester present message (hex)', 'keepcfg', n.message) +
         field('Interval (ms)', 'every', n.interval, '', num);
@@ -1893,6 +1886,8 @@ async function apply() {
       throw Error('The selected layer changed. Close this dialog and choose a layer again.');
     const id = uid();
     const layer = { id, type, name, parent: n.id, passive: imported(n) || el('monitor').checked };
+    if (type === 'J1939-TP') layer.broadcast = el('broadcast').checked;
+    if (type === 'J1939') layer.no_response_timeout_ms = 1250;
     if (type === 'Terminal') layer.terminal = terminalOptions();
     if (el('tx'))
       Object.assign(layer, {
@@ -1904,6 +1899,7 @@ async function apply() {
     return;
   }
   const cfg = { name };
+  if (el('broadcast')) cfg.broadcast = el('broadcast').checked;
   if (el('termCols')) cfg.terminal = terminalOptions();
   if (el('rate')) {
     cfg.rate = +el('rate').value;
@@ -2098,7 +2094,6 @@ async function action(a, b, e) {
     case 'export_capture':
     case 'save':
     case 'load':
-    case 'demo':
       await changeFile(a, b?.dataset.extension);
       break;
     case 'close':

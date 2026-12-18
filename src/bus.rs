@@ -242,7 +242,7 @@ impl Bus {
         self.raw.push_back((p, receipt));
         Ok(())
     }
-    pub fn receive(&mut self, p: &Packet, trace: &mut Trace) {
+    fn receive(&mut self, p: &Packet, trace: &mut Trace) {
         // The monitor receives everything. Existing log and channel subscriptions stay scoped.
         let time = trace.timestamp_us();
         if let Packet::Frame(f) = p {
@@ -507,12 +507,6 @@ impl Bus {
             };
             self.receive(&packet, trace);
             work = true
-        }
-        for i in 0..self.channels.len() {
-            if let Some(packet) = self.channels[i].virtual_rx(trace.now()) {
-                self.receive(&packet, trace);
-                work = true
-            }
         }
         if self.cfg.passive || self.flight.is_some() {
             return Ok(work);

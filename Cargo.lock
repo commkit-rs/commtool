@@ -463,6 +463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "commkit-diag-sae-j1939"
+version = "0.3.0"
+dependencies = [
+ "commkit",
+ "commkit-link-can",
+]
+
+[[package]]
 name = "commkit-diag-sae-j1979"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -566,6 +574,7 @@ dependencies = [
  "commkit",
  "commkit-diag-iso-14229-1",
  "commkit-diag-iso-14230-3",
+ "commkit-diag-sae-j1939",
  "commkit-diag-sae-j1979",
  "commkit-hal-desktop",
  "commkit-hal-j2534",

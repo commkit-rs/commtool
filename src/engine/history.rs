@@ -73,8 +73,13 @@ impl Engine {
                     .filter(|e| e.id == *parent && matches!(e.dir.as_str(), "TX" | "RX"))
                 {
                     let dir = if row.dir == "TX" { "TX" } else { "RX" };
-                    let (observer, packet) = if let Some((tx, reply)) = &route {
-                        if row.rtr || row.fd != layer.fd || (&row.can != tx && &row.can != reply) {
+                    let (observer, packet) = if bus.cfg.kind == Kind::Can {
+                        if row.rtr
+                            || row.fd != layer.fd
+                            || route
+                                .as_ref()
+                                .is_some_and(|(tx, reply)| &row.can != tx && &row.can != reply)
+                        {
                             continue;
                         }
                         let frame = CanFrame::new(

@@ -8,7 +8,7 @@ use crate::{
 };
 use commkit::{Instant, Transport, TxStatus, TxToken};
 use commkit_link_can::CanId;
-use commkit_tp_iso_15765_2::{IsoTpConfig, IsoTpState, IsoTpTransport};
+use commkit_tp_iso_15765_2::{IsoTpConfig, IsoTpTransport};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -32,7 +32,6 @@ struct CanRoute {
     rx: CanId,
     host: Box<Iso>,
     reverse: Option<Box<Iso>>,
-    peer: Option<Box<Iso>>,
     reverse_frames: Vec<u64>,
     fd: bool,
 }
@@ -44,6 +43,7 @@ struct Serial {
 }
 enum Framing {
     Iso(CanRoute),
+    J1939(Box<crate::j1939::Route>),
     Serial(Serial),
 }
 
@@ -63,20 +63,19 @@ pub struct Channel {
     pub diagnostics: Vec<Diagnostic>,
     pub passive: bool,
     framing: Framing,
-    virtual_bus: bool,
     tx: Option<Vec<u8>>,
     pub tx_receipt: Option<crate::engine::TxReceipt>,
     tx_frames: Vec<u64>,
     rx_frames: Vec<u64>,
     outstanding: Option<Exchange>,
     deferred: Option<PendingSend>,
-    responses: VecDeque<(u64, Vec<u8>)>,
 }
 impl Channel {
     pub fn new(bus: &Layer, layer: Layer, diagnostics: Vec<Layer>) -> Result<Self> {
         let passive = bus.passive || layer.passive;
-        let virtual_bus = bus.device.starts_with("virtual-");
-        let framing = if layer.kind == Kind::Iso {
+        let framing = if layer.kind == Kind::J1939Tp {
+            Framing::J1939(crate::j1939::Route::new(&layer, passive)?)
+        } else if layer.kind == Kind::Iso {
             let tx = can_id(&layer.tx)?;
             let rx = can_id(&layer.rx)?;
             Framing::Iso(CanRoute {
@@ -84,7 +83,6 @@ impl Channel {
                 rx,
                 host: iso(tx, layer.fd),
                 reverse: passive.then(|| iso(rx, layer.fd)),
-                peer: (virtual_bus && !passive).then(|| iso(rx, layer.fd)),
                 reverse_frames: vec![],
                 fd: layer.fd,
             })
@@ -103,14 +101,12 @@ impl Channel {
                 .collect(),
             passive,
             framing,
-            virtual_bus,
             tx: None,
             tx_receipt: None,
             tx_frames: vec![],
             rx_frames: vec![],
             outstanding: None,
             deferred: None,
-            responses: VecDeque::new(),
         })
     }
     pub fn contains(&self, id: &str) -> bool {
@@ -172,10 +168,14 @@ impl Channel {
         match &self.framing {
             Framing::Iso(c) => c.host.config().n_a_timeout.as_ticks(),
             Framing::Serial(_) => 5_000_000,
+            Framing::J1939(_) => 1_250_000,
         }
     }
     pub fn fail_link(&mut self, reason: &str, trace: &mut Trace) {
         self.complete_tx(Err(reason.into()));
+        if let Framing::J1939(c) = &mut self.framing {
+            c.reset()
+        }
         if let Framing::Iso(c) = &mut self.framing {
             c.host.reset();
             c.host.take_error();
@@ -247,13 +247,20 @@ impl Channel {
             self.deferred = Some(PendingSend { data, exchange });
             return Ok(());
         }
-        self.write(data)?;
+        self.write(data, exchange.is_none())?;
         self.outstanding = exchange;
         Ok(())
     }
-    fn write(&mut self, data: Vec<u8>) -> Result<()> {
+    fn write(&mut self, data: Vec<u8>, raw: bool) -> Result<()> {
         match &mut self.framing {
             Framing::Iso(c) => c.host.write(&data).map_err(|e| format!("ISO-TP: {e:?}"))?,
+            Framing::J1939(c) => {
+                let (pg, b) = commkit_diag_sae_j1939::Pgn::split(&data)
+                    .map_err(|_| "Expected three-byte little-endian PGN and data")?;
+                c.host
+                    .write_pgn(pg, b, 6, raw && self.layer.broadcast)
+                    .map_err(|e| format!("J1939: {e:?}"))?
+            }
             Framing::Serial(s) => s.queued = Some(cobs(&data)),
         }
         self.tx_frames.clear();
@@ -315,7 +322,6 @@ impl Channel {
         if self.outstanding.is_none() {
             self.complete_tx(Ok(seq));
         }
-        let mut protocol = self.diagnostics.first().map(|d| d.layer.kind);
         for child in &self.diagnostics {
             let diag = &child.layer;
             let ex = self.outstanding.as_mut().filter(|ex| ex.layer == diag.id);
@@ -333,24 +339,10 @@ impl Channel {
                 ex.as_ref().map(|e| e.id),
             );
             if let Some(ex) = ex {
-                protocol = Some(diag.kind);
                 ex.transmitted(trace.now(), diag);
             }
         }
         self.tx_frames.clear();
-        if self.virtual_bus {
-            let now = trace.now();
-            if protocol == Some(Kind::Obd) {
-                self.responses
-                    .push_back((now + 5000, crate::obd::virtual_reply(&data)));
-            } else if protocol == Some(Kind::Kwp) {
-                if let Some(reply) = kwp_reply(&data) {
-                    self.responses.push_back((now + 5000, reply));
-                }
-            } else {
-                self.responses.extend(virtual_replies(&data, now))
-            }
-        }
     }
     fn receive(
         &mut self,
@@ -366,7 +358,14 @@ impl Channel {
         let result = if reverse {
             None
         } else {
-            self.outstanding.as_mut().and_then(|ex| ex.accept(data))
+            let local = if let Framing::J1939(c) = &self.framing {
+                Some(c.host.local_address())
+            } else {
+                None
+            };
+            self.outstanding
+                .as_mut()
+                .and_then(|ex| ex.accept(data, local))
         };
         for child in &self.diagnostics {
             let matched = result.filter(|_| self.owner() == Some(&child.layer.id));
@@ -408,6 +407,32 @@ impl Channel {
                 self.finish("transport_error", &[], trace);
             }
         }
+        if let Framing::J1939(c) = &mut self.framing {
+            let incoming = c.host.incoming();
+            let error = c.poll(at);
+            let interrupted = incoming.is_some()
+                && c.host.incoming().is_none()
+                && self
+                    .outstanding
+                    .as_ref()
+                    .is_some_and(|ex| ex.requested == incoming);
+            if self.tx.is_some()
+                && let TxStatus::Failed(err) = c.host.tx_status()
+            {
+                self.tx = None;
+                self.tx_frames.clear();
+                let reason = format!("J1939 transmit failed: {err:?}");
+                self.complete_tx(Err(reason.clone()));
+                trace.error(&self.layer.id, &reason);
+                self.finish("transport_error", &[], trace);
+            }
+            if let Some(reason) = error {
+                trace.error(&self.layer.id, &reason);
+                if interrupted {
+                    self.finish("transport_error", &[], trace)
+                }
+            }
+        }
         if let Some(s) = self.outstanding.as_ref().and_then(|x| x.expired(now)) {
             self.finish(s, &[], trace)
         }
@@ -415,7 +440,7 @@ impl Channel {
             return;
         }
         if let Some(send) = self.deferred.take() {
-            match self.write(send.data) {
+            match self.write(send.data, send.exchange.is_none()) {
                 Ok(()) => self.outstanding = send.exchange,
                 Err(reason) => self.fail_deferred(send.exchange, &reason, trace),
             }
@@ -441,7 +466,10 @@ impl Channel {
             return None;
         }
         match &mut self.framing {
-            Framing::Iso(c) => c
+            Framing::Iso(CanRoute { host, .. }) => host
+                .packet_tx(at)
+                .map(|o| (Packet::Frame(o.packet), Some(o.token))),
+            Framing::J1939(c) => c
                 .host
                 .packet_tx(at)
                 .map(|o| (Packet::Frame(o.packet), Some(o.token))),
@@ -455,17 +483,22 @@ impl Channel {
         frame_id: u64,
         trace: &mut Trace,
     ) -> Result<()> {
-        if let Framing::Iso(c) = &mut self.framing {
+        if let Framing::J1939(c) = &mut self.framing {
+            if !c.confirm(
+                token.ok_or("Missing CAN token")?,
+                Instant::from_ticks(trace.now()),
+            )? {
+                return Ok(());
+            }
+            self.tx_frames.push(frame_id);
+            if !c.complete() {
+                return Ok(());
+            }
+        } else if let Framing::Iso(c) = &mut self.framing {
             let at = Instant::from_ticks(trace.now());
             c.host
                 .packet_tx_done(token.ok_or("Missing CAN token")?, at)
                 .map_err(|e| format!("CAN TX completion: {e:?}"))?;
-            if let (Some(peer), Packet::Frame(f)) = (&mut c.peer, p) {
-                let _ = peer.packet_rx(*f, at);
-                if peer.received().is_some() {
-                    peer.release_received()
-                }
-            }
             if p.data()[0] >> 4 == 3 {
                 self.rx_frames.push(frame_id);
                 return Ok(());
@@ -484,6 +517,29 @@ impl Channel {
         let at = Instant::from_ticks(trace.now());
         let mut ready = vec![];
         match (&mut self.framing, p) {
+            (Framing::J1939(c), Packet::Frame(f)) => {
+                let before = c.host.incoming();
+                let result = c.inbound(*f, at, frame_id, &mut ready);
+                let interrupted = before.is_some()
+                    && c.host.incoming().is_none()
+                    && ready.is_empty()
+                    && self
+                        .outstanding
+                        .as_ref()
+                        .is_some_and(|ex| ex.requested == before);
+                if let Err(reason) = result {
+                    trace.error(&self.layer.id, &reason)
+                }
+                if let (Some(pg), Some(ex)) = (c.host.incoming(), &mut self.outstanding) {
+                    ex.responding(pg)
+                }
+                if self.tx.is_some() && c.complete() {
+                    self.tx_completed(trace)
+                }
+                if interrupted {
+                    self.finish("transport_error", &[], trace)
+                }
+            }
             (Framing::Serial(s), Packet::Bytes(b)) => {
                 for &v in b {
                     if s.discard {
@@ -576,74 +632,4 @@ impl Channel {
             self.receive(&data, &frames, reverse, dir, trace)
         }
     }
-    pub fn virtual_rx(&mut self, now: u64) -> Option<Packet> {
-        if !self.virtual_bus {
-            return None;
-        }
-        let due = self.responses.front().is_some_and(|(at, _)| *at <= now);
-        match &mut self.framing {
-            Framing::Serial(_) => {
-                due.then(|| Packet::Bytes(cobs(&self.responses.pop_front().unwrap().1)))
-            }
-            Framing::Iso(c) => {
-                let peer = c.peer.as_mut()?;
-                let at = Instant::from_ticks(now);
-                if due && peer.poll(at) == IsoTpState::Idle {
-                    let (_, reply) = self.responses.pop_front()?;
-                    peer.write(&reply).ok()?;
-                }
-                let out = peer.packet_tx(at)?;
-                peer.packet_tx_done(out.token, at).ok()?;
-                Some(Packet::Frame(out.packet))
-            }
-        }
-    }
-}
-
-// Virtual transports use this small KWP2000 test ECU.
-fn kwp_reply(data: &[u8]) -> Option<Vec<u8>> {
-    Some(match data {
-        [0x3e, 2] => return None,
-        [0x3e] | [0x3e, 1] => vec![0x7e],
-        [0x10, mode] => vec![0x50, *mode],
-        [0x20] => vec![0x60],
-        [0x1a, ..] => b"\x5aCOMMKit".to_vec(),
-        [0x21, id, ..] => vec![0x61, *id, 0x42],
-        [0x22, 0x69, 0x6a, ..] => vec![0x62, 0x69, 0x6a, 0x42],
-        [sid @ 0x31..=0x33, id, ..] => vec![sid + 0x40, *id, 0],
-        [0x80, id, ..] => vec![0x7f, 0x80, *id, 0x11],
-        [sid, ..] => vec![0x7f, *sid, 0x31],
-        [] => return None,
-    })
-}
-
-// Deterministic software ECU. Only virtual devices construct this peer.
-fn virtual_replies(data: &[u8], now: u64) -> Vec<(u64, Vec<u8>)> {
-    let reply = match data {
-        [0x3e, 0x80] => return vec![],
-        [0x3e, 0] => vec![0x7e, 0],
-        [0x3e] => vec![0x7f, 0x3e, 0x13],
-        [0x10, s] => vec![0x50, *s, 0, 50, 1, 244],
-        [0x22, rest @ ..]
-            if !rest.is_empty()
-                && rest.len() <= 1364
-                && rest.chunks(2).all(|v| v == [0x69, 0x6a]) =>
-        {
-            let mut b = vec![0x62];
-            for _ in rest.chunks(2) {
-                b.extend([0x69, 0x6a]);
-                b.extend(((now / 1000) as u32).to_be_bytes())
-            }
-            b
-        }
-        [0x31, sub, hi, lo, ..] => {
-            return vec![
-                (now + 15000, vec![0x7f, 0x31, 0x78]),
-                (now + 2600000, vec![0x71, *sub, *hi, *lo]),
-            ];
-        }
-        [sid, ..] => vec![0x7f, *sid, 0x31],
-        _ => return vec![],
-    };
-    vec![(now + 5000, reply)]
 }

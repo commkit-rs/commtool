@@ -198,29 +198,3 @@ pub fn annotate(row: &mut Value) {
         row["decoded"] = analyze(&data);
     }
 }
-
-pub fn virtual_reply(request: &[u8]) -> Vec<u8> {
-    match request {
-        [1, ids @ ..] if !ids.is_empty() => {
-            let mut out = vec![0x41];
-            for &id in ids {
-                out.push(id);
-                out.extend_from_slice(match id {
-                    0 => &[0x88, 0x18, 0, 0],
-                    1 => &[0x82, 0x07, 0x65, 0x04],
-                    5 => &[0x82],
-                    0x0c => &[0x1a, 0xf8],
-                    0x0d => &[88],
-                    _ => return vec![0x7f, 1, 0x31],
-                });
-            }
-            out
-        }
-        [2, 5, n] => vec![0x42, 5, *n, 0x78],
-        [3] => vec![0x43, 2, 0x01, 0x33, 0x03, 0],
-        [7 | 10] => vec![request[0] + 0x40, 0],
-        [9, 0] => vec![0x49, 0, 0x40, 0, 0, 0],
-        [9, 2] => b"\x49\x02\x01COMMKT12345678901".to_vec(),
-        _ => vec![0x7f, request[0], 0x31],
-    }
-}

@@ -27,8 +27,10 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let wait = json!({"type":"integer","minimum":0,"maximum":3600000,"description":"Caller wait budget in ms. Zero returns immediately. A wait timeout never resends or cancels a request."});
     let number = json!({"type":"integer","minimum":0});
     let hex = json!({"type":"string","description":"Hexadecimal bytes, whitespace optional"});
-    let sid = json!({"type":"string","description":"Two hexadecimal SID digits"});
-    let protocol = json!({"type":"string","enum":["UDS","KWP2000","OBD-II"],"default":"UDS"});
+    let sid =
+        json!({"type":"string","description":"Two hexadecimal SID digits or a J1939 PGN in hex"});
+    let protocol =
+        json!({"type":"string","enum":["UDS","KWP2000","OBD-II","J1939"],"default":"UDS"});
     let fields = json!({"type":"array","items":hex,"description":"Hex fields in services order. Use an empty string for an omitted optional field."});
     add(
         "devices",
@@ -73,7 +75,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "interface_configure",
-        "Create or patch a CAN or UART layer. New layers require type and device from devices, e.g. virtual-can:1 or virtual-uart:1. Use interface for a multi-port key. Defaults are 500000 bit/s CAN, 115200 baud UART. Physical changes disconnect the interface. Use interface_connect separately.",
+        "Create or patch a CAN or UART layer. New layers require type and device from devices. Use interface for a multi-port key. Defaults are 500000 bit/s CAN, 115200 baud UART. Physical changes disconnect the interface. Use interface_connect separately.",
         json!({"layer":layer,"type":{"type":"string","enum":["CAN","UART"]},"name":text,
                "device":text,"interface":text,"rate":rate,"passive":flag,"fd":flag,"data_rate":rate,
                "filters":filters,
@@ -128,15 +130,15 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "transport_configure",
-        "Create or patch an ISO-TP or COBS channel. Supply type and parent interface ID on creation. ISO-TP requires CAN, defaults to TX 7E0 and RX 7E8, with independent fd (default false). COBS requires UART. Passive channels only observe.",
-        json!({"layer":layer,"type":{"type":"string","enum":["ISO-TP","COBS"]},"name":text,
-               "parent":layer,"tx":can_id,"rx":can_id,"fd":flag,"passive":flag,"revision":number}),
+        "Create or patch an ISO-TP, J1939-TP or COBS channel. Supply type and parent interface ID on creation. ISO-TP requires CAN, defaults to TX 7E0 and RX 7E8, with independent fd (default false). J1939-TP uses CAN with assigned local tx and peer rx hex source addresses (defaults F9 and 00). J1939-TP defaults to classic J1939-21 even on an FD interface. Set fd=true on the transport for J1939-22. Set broadcast for global raw transport sends (BAM for long data). Diagnostic requests remain peer-specific. Prefix each message with the three-byte little-endian PGN. COBS requires UART. Passive channels only observe.",
+        json!({"layer":layer,"type":{"type":"string","enum":["ISO-TP","COBS","J1939-TP"]},"name":text,
+               "parent":layer,"tx":can_id,"rx":can_id,"broadcast":flag,"fd":flag,"passive":flag,"revision":number}),
         &["layer"],
     );
     add(
         "diagnostic_configure",
-        "Create or patch a UDS, KWP2000 or OBD-II layer. Supply type and parent transport ID on creation. Both ISO-TP and COBS support multiple diagnostic layers sharing one request slot. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (UDS default 3E 00, KWP2000 default 3E) and interval (default 2000 ms). Start it separately.",
-        json!({"layer":layer,"type":{"type":"string","enum":["UDS","KWP2000","OBD-II"]},"name":text,
+        "Create or patch a UDS, KWP2000, OBD-II or J1939 layer. Supply type and parent transport ID on creation. J1939 requires J1939-TP. Both ISO-TP and COBS support multiple diagnostic layers sharing one request slot. Configure first response and total deadlines in ms. UDS/KWP2000 tester present uses message (UDS default 3E 00, KWP2000 default 3E) and interval (default 2000 ms). Start it separately.",
+        json!({"layer":layer,"type":{"type":"string","enum":["UDS","KWP2000","OBD-II","J1939"]},"name":text,
                "parent":layer,"passive":flag,"no_response_timeout_ms":timer,"timeout_ms":timer,
                "message":hex,"interval":timer,"revision":number}),
         &["layer"],
@@ -156,7 +158,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     add(
         "workspace_apply",
         "Apply a complete v1 workspace with optimistic revision check. New or physically changed devices start disconnected. Use the current workspace as template.",
-        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses a CAN parent, tx and rx. A UART accepts one COBS and one Terminal. ISO-TP and COBS both accept multiple UDS, KWP2000 and OBD-II layers. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
+        json!({"workspace":{"type":"object","description":"version 1, name, nodes and logs arrays. Optional device_names maps device IDs to names. CAN/UART nodes use device, interface (local key, default empty) and rate. Add one root per selected interface. ISO-TP uses a CAN parent, tx and rx. J1939-TP uses a CAN parent, local tx and peer rx hex addresses and accepts J1939 diagnostic children. A UART accepts one COBS and one Terminal. ISO-TP and COBS both accept multiple UDS, KWP2000 and OBD-II layers. Each node has a unique id, name, type and optional passive flag."},"revision":number}),
         &["workspace", "revision"],
     );
     for (name, desc) in [
@@ -179,9 +181,15 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     }
     add(
         "services",
-        "Provide service (two hex digits) for named fields, defaults and widths in wire order. Omit it for the whole UDS, KWP2000 or OBD-II catalog as [SID,name,field...]. Each field is label:default:width where ? indicates optional, d means DID list and omitted width is variable.",
+        "Provide service (two hex digits, or requested hex PGN for J1939) for named fields, defaults and widths in wire order. Omit it for the whole UDS, KWP2000, OBD-II or J1939 catalog as [SID,name,field...]. Each field is label:default:width where ? indicates optional, d means DID list and omitted width is variable.",
         json!({"protocol":protocol,"service":sid}),
         &[],
+    );
+    add(
+        "j1939_decode",
+        "Decode a J1939 message including its three-byte little-endian PGN prefix. Example CA FE 00 00 FF 00 00 00 00 FF FF.",
+        json!({"data":hex}),
+        &["data"],
     );
     add(
         "obd_decode",
@@ -191,7 +199,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "encode",
-        "Validate a UDS (default), KWP2000 or OBD-II request without transmitting.",
+        "Validate a UDS (default), KWP2000, OBD-II or J1939 request without transmitting.",
         json!({"protocol":protocol,"service":sid,"fields":fields}),
         &["service", "fields"],
     );
@@ -203,7 +211,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "diagnostic_request",
-        "Send one UDS, KWP2000 or OBD-II request and await its matched result including response data and any NRC. Use raw data OR service and ordered fields. Default wait_ms 10000. If waiting, continue with request_result using request. Never repeat a send just to poll.",
+        "Send one UDS, KWP2000, OBD-II or J1939 request and await its matched result including response data and any NRC. Use raw data OR service and ordered fields. Default wait_ms 10000. If waiting, continue with request_result using request. Never repeat a send just to poll.",
         json!({"layer":layer,"data":hex,"service":sid,"fields":fields,"revision":number,"wait_ms":wait}),
         &["layer"],
     );
@@ -246,12 +254,6 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         "Get a message and all its backing frames. Missing records have expired.",
         json!({"seq":number}),
         &["seq"],
-    );
-    add(
-        "virtual_receive",
-        "Inject one raw CAN frame or UART byte chunk into a virtual link only.",
-        json!({"layer":layer,"data":hex,"can_id":can_id,"revision":number}),
-        &["layer", "data"],
     );
     list
 });
