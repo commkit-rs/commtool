@@ -47,8 +47,29 @@ enum Framing {
     Serial(Serial),
 }
 
+/// An assembled message. Only a J1939 endpoint needs a parameter group.
+pub enum Message {
+    Bytes(Vec<u8>),
+    J1939(commkit_diag_sae_j1939::Message<Vec<u8>>),
+}
+impl Message {
+    pub const EMPTY: Self = Self::Bytes(Vec::new());
+    pub fn data(&self) -> &[u8] {
+        match self {
+            Self::Bytes(data) => data,
+            Self::J1939(msg) => &msg.data,
+        }
+    }
+    pub fn pgn(&self) -> Option<commkit_diag_sae_j1939::Pgn> {
+        match self {
+            Self::Bytes(_) => None,
+            Self::J1939(msg) => Some(msg.pgn),
+        }
+    }
+}
+
 struct PendingSend {
-    data: Vec<u8>,
+    message: Message,
     exchange: Option<Exchange>,
 }
 
@@ -63,7 +84,7 @@ pub struct Channel {
     pub diagnostics: Vec<Diagnostic>,
     pub passive: bool,
     framing: Framing,
-    tx: Option<Vec<u8>>,
+    tx: Option<Message>,
     pub tx_receipt: Option<crate::engine::TxReceipt>,
     tx_frames: Vec<u64>,
     rx_frames: Vec<u64>,
@@ -187,9 +208,16 @@ impl Channel {
         self.tx = None;
         self.tx_frames.clear();
         self.rx_frames.clear();
-        trace.record(&self.layer.id, "ERR", &[], &[], reason, self.request());
+        trace.record(
+            &self.layer.id,
+            "ERR",
+            &Message::EMPTY,
+            &[],
+            reason,
+            self.request(),
+        );
         if let Some(ex) = self.outstanding.take() {
-            self.record_result(ex, "transport_error", &[], Some(reason), trace);
+            self.record_result(ex, "transport_error", &Message::EMPTY, Some(reason), trace);
         }
         if let Some(send) = self.deferred.take() {
             self.fail_deferred(send.exchange, reason, trace);
@@ -200,7 +228,7 @@ impl Channel {
         let note = format!("Queued send failed: {reason}");
         trace.error(&self.layer.id, &note);
         if let Some(ex) = exchange {
-            self.record_result(ex, "transport_error", &[], Some(&note), trace);
+            self.record_result(ex, "transport_error", &Message::EMPTY, Some(&note), trace);
         }
     }
     pub fn status(&self, now: u64, selected: &str) -> Value {
@@ -225,7 +253,7 @@ impl Channel {
             "last":child["last"],"remaining_ms":child["remaining_ms"]
         })
     }
-    pub fn start(&mut self, data: Vec<u8>, exchange: Option<Exchange>) -> Result<()> {
+    pub fn start(&mut self, message: Message, exchange: Option<Exchange>) -> Result<()> {
         if self.passive
             || exchange.as_ref().is_some_and(|ex| {
                 !self
@@ -239,35 +267,35 @@ impl Channel {
         if !self.can_send() {
             return Err("Channel busy".into());
         }
-        if data.is_empty() || data.len() > 4095 {
+        if message.data().is_empty() || message.data().len() > 4095 {
             return Err("Expected 1–4095 bytes".into());
         }
         // Reserve one turn behind Tester Present without changing its response matching.
         if self.outstanding.is_some() {
-            self.deferred = Some(PendingSend { data, exchange });
+            self.deferred = Some(PendingSend { message, exchange });
             return Ok(());
         }
-        self.write(data, exchange.is_none())?;
+        self.write(message, exchange.is_none())?;
         self.outstanding = exchange;
         Ok(())
     }
-    fn write(&mut self, data: Vec<u8>, raw: bool) -> Result<()> {
-        match &mut self.framing {
-            Framing::Iso(c) => c.host.write(&data).map_err(|e| format!("ISO-TP: {e:?}"))?,
-            Framing::J1939(c) => {
-                let (pg, b) = commkit_diag_sae_j1939::Pgn::split(&data)
-                    .map_err(|_| "Expected three-byte little-endian PGN and data")?;
-                c.host
-                    .write_pgn(pg, b, 6, raw && self.layer.broadcast)
-                    .map_err(|e| format!("J1939: {e:?}"))?
+    fn write(&mut self, message: Message, raw: bool) -> Result<()> {
+        match (&mut self.framing, &message) {
+            (Framing::Iso(c), Message::Bytes(data)) => {
+                c.host.write(data).map_err(|e| format!("ISO-TP: {e:?}"))?
             }
-            Framing::Serial(s) => s.queued = Some(cobs(&data)),
+            (Framing::J1939(c), Message::J1939(msg)) => c
+                .host
+                .write_pgn(msg.pgn, &msg.data, 6, raw && self.layer.broadcast)
+                .map_err(|e| format!("J1939: {e:?}"))?,
+            (Framing::Serial(s), Message::Bytes(data)) => s.queued = Some(cobs(data)),
+            _ => return Err("Message type does not match transport".into()),
         }
         self.tx_frames.clear();
-        self.tx = Some(data);
+        self.tx = Some(message);
         Ok(())
     }
-    fn finish(&mut self, status: &str, reply: &[u8], trace: &mut Trace) {
+    fn finish(&mut self, status: &str, reply: &Message, trace: &mut Trace) {
         if let Some(ex) = self.outstanding.take() {
             self.record_result(ex, status, reply, None, trace);
         }
@@ -276,7 +304,7 @@ impl Channel {
         &mut self,
         ex: Exchange,
         status: &str,
-        reply: &[u8],
+        reply: &Message,
         error: Option<&str>,
         trace: &mut Trace,
     ) {
@@ -309,11 +337,13 @@ impl Channel {
         }
     }
     fn tx_completed(&mut self, trace: &mut Trace) {
-        let Some(data) = self.tx.take() else { return };
+        let Some(message) = self.tx.take() else {
+            return;
+        };
         let seq = trace.record(
             &self.layer.id,
             "TX",
-            &data,
+            &message,
             &self.tx_frames,
             "",
             self.request(),
@@ -333,7 +363,7 @@ impl Channel {
             trace.record(
                 &diag.id,
                 "TX",
-                &data,
+                &message,
                 &self.tx_frames,
                 note,
                 ex.as_ref().map(|e| e.id),
@@ -346,14 +376,14 @@ impl Channel {
     }
     fn receive(
         &mut self,
-        data: &[u8],
+        message: &Message,
         frames: &[u64],
         reverse: bool,
         dir: &'static str,
         trace: &mut Trace,
     ) {
         let note = if reverse { "Observed request" } else { "" };
-        trace.record(&self.layer.id, dir, data, frames, note, self.request());
+        trace.record(&self.layer.id, dir, message, frames, note, self.request());
         // Match once on the shared transport. Other clients only observe the bytes.
         let result = if reverse {
             None
@@ -365,14 +395,14 @@ impl Channel {
             };
             self.outstanding
                 .as_mut()
-                .and_then(|ex| ex.accept(data, local))
+                .and_then(|ex| ex.accept(message, local))
         };
         for child in &self.diagnostics {
             let matched = result.filter(|_| self.owner() == Some(&child.layer.id));
             trace.record(
                 &child.layer.id,
                 dir,
-                data,
+                message,
                 frames,
                 matched.unwrap_or(note),
                 matched.and(self.request()),
@@ -381,7 +411,7 @@ impl Channel {
         if let Some(status) = result
             && status != "pending"
         {
-            self.finish(status, data, trace);
+            self.finish(status, message, trace);
         }
     }
     pub fn poll(&mut self, at: Instant, trace: &mut Trace, next_request: &mut u64) {
@@ -404,7 +434,7 @@ impl Channel {
                 if self.outstanding.is_none() {
                     self.complete_tx(Err("ISO-TP transmit failed".into()));
                 }
-                self.finish("transport_error", &[], trace);
+                self.finish("transport_error", &Message::EMPTY, trace);
             }
         }
         if let Framing::J1939(c) = &mut self.framing {
@@ -424,23 +454,23 @@ impl Channel {
                 let reason = format!("J1939 transmit failed: {err:?}");
                 self.complete_tx(Err(reason.clone()));
                 trace.error(&self.layer.id, &reason);
-                self.finish("transport_error", &[], trace);
+                self.finish("transport_error", &Message::EMPTY, trace);
             }
             if let Some(reason) = error {
                 trace.error(&self.layer.id, &reason);
                 if interrupted {
-                    self.finish("transport_error", &[], trace)
+                    self.finish("transport_error", &Message::EMPTY, trace)
                 }
             }
         }
         if let Some(s) = self.outstanding.as_ref().and_then(|x| x.expired(now)) {
-            self.finish(s, &[], trace)
+            self.finish(s, &Message::EMPTY, trace)
         }
         if self.in_flight() {
             return;
         }
         if let Some(send) = self.deferred.take() {
-            match self.write(send.data, send.exchange.is_none()) {
+            match self.write(send.message, send.exchange.is_none()) {
                 Ok(()) => self.outstanding = send.exchange,
                 Err(reason) => self.fail_deferred(send.exchange, &reason, trace),
             }
@@ -455,7 +485,7 @@ impl Channel {
             *next_request += 1;
             let data = bytes(d.tester_present()).expect("validated timer");
             if let Err(e) = Exchange::new(d, *next_request, data.clone(), false, true)
-                .and_then(|ex| self.start(data, Some(ex)))
+                .and_then(|ex| self.start(Message::Bytes(data), Some(ex)))
             {
                 trace.error(&self.layer.id, &e)
             }
@@ -537,7 +567,7 @@ impl Channel {
                     self.tx_completed(trace)
                 }
                 if interrupted {
-                    self.finish("transport_error", &[], trace)
+                    self.finish("transport_error", &Message::EMPTY, trace)
                 }
             }
             (Framing::Serial(s), Packet::Bytes(b)) => {
@@ -568,7 +598,11 @@ impl Channel {
                         match commkit_tp_cobs::decode(&s.body, &mut data) {
                             Ok(n) => {
                                 data.truncate(n);
-                                ready.push((data, std::mem::take(&mut self.rx_frames), false))
+                                ready.push((
+                                    Message::Bytes(data),
+                                    std::mem::take(&mut self.rx_frames),
+                                    false,
+                                ))
                             }
                             Err(_) => {
                                 self.rx_frames.clear();
@@ -622,14 +656,18 @@ impl Channel {
                     let _ = decoder.packet_tx_done(fc.token, at);
                 }
                 if let Some(msg) = decoder.received() {
-                    ready.push((msg.to_vec(), std::mem::take(frames), reverse));
+                    ready.push((
+                        Message::Bytes(msg.to_vec()),
+                        std::mem::take(frames),
+                        reverse,
+                    ));
                     decoder.release_received()
                 }
             }
             _ => {}
         }
-        for (data, frames, reverse) in ready {
-            self.receive(&data, &frames, reverse, dir, trace)
+        for (message, frames, reverse) in ready {
+            self.receive(&message, &frames, reverse, dir, trace)
         }
     }
 }

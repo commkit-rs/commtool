@@ -1,9 +1,10 @@
 use crate::{
     Result,
     bus::Bus,
-    channel::Channel,
+    channel::{Channel, Message},
     config::{Kind, Workspace, bytes, hex},
     diag::{self, Exchange},
+    j1939,
     terminal::Terminal,
     trace::Trace,
 };
@@ -212,6 +213,12 @@ impl Engine {
         if kind == Kind::Can && args.get("can_id").is_none() {
             return Err("Supply can_id when sending a CAN frame".into());
         }
+        let pgn = match kind {
+            Kind::J1939Tp => Some(j1939::parse(string(args, "pgn")?)?),
+            _ if args.get("pgn").is_some() => return Err("Supply pgn only for J1939-TP".into()),
+            Kind::J1939 => Some(commkit_diag_sae_j1939::Pgn::REQUEST),
+            _ => None,
+        };
         let typed = args.get("service").is_some();
         let terminal_input = args.get("text").is_some() || args.get("key").is_some();
         if !terminal_input
@@ -253,12 +260,21 @@ impl Engine {
                 None
             };
             let channel = self.channel(id)?;
-            channel.start(data, exchange)?;
+            let message = match pgn {
+                Some(pgn) => Message::J1939(commkit_diag_sae_j1939::Message { pgn, data }),
+                None => Message::Bytes(data),
+            };
+            channel.start(message, exchange)?;
             if !kind.diagnostic() {
                 channel.tx_receipt = receipt;
             }
         }
-        Ok(json!({"accepted":true,"data":wire,"request":request,"after":self.trace.seq()}))
+        let mut result =
+            json!({"accepted":true,"data":wire,"request":request,"after":self.trace.seq()});
+        if let Some(pg) = pgn {
+            result["pgn"] = json!(j1939::id(pg));
+        }
+        Ok(result)
     }
     fn check_revision(&self, method: &str, a: &Value) -> Result<()> {
         let revision = a["revision"].as_u64();
@@ -274,26 +290,20 @@ impl Engine {
         Ok(())
     }
     fn analyze_rows(&self, mut page: Value) -> Value {
-        let decoded: Vec<_> = self
+        let obd: Vec<_> = self
             .ws
             .nodes
             .iter()
-            .filter(|n| matches!(n.kind, Kind::Obd | Kind::J1939 | Kind::J1939Tp))
+            .filter(|n| n.kind == Kind::Obd)
+            .map(|n| n.id.as_str())
             .collect();
-        if decoded.is_empty() {
-            return page;
-        }
         let annotate = |row: &mut Value| {
-            if let Some(layer) = decoded.iter().find(|n| row["id"] == n.id) {
-                if layer.kind == Kind::Obd {
-                    crate::obd::annotate(row)
-                } else if let Some(data) = row["data"]
-                    .as_str()
-                    .and_then(|s| bytes(s).ok())
-                    .filter(|b| !b.is_empty())
-                {
-                    row["decoded"] = crate::j1939::analyze(&data);
+            if let Some(pgn) = row["pgn"].as_str().and_then(|s| j1939::parse(s).ok()) {
+                if let Some(data) = row["data"].as_str().and_then(|s| bytes(s).ok()) {
+                    row["decoded"] = j1939::analyze(pgn, &data);
                 }
+            } else if row["id"].as_str().is_some_and(|id| obd.contains(&id)) {
+                crate::obd::annotate(row);
             }
         };
         if let Some(rows) = page.get_mut("events").and_then(Value::as_array_mut) {
@@ -504,6 +514,10 @@ impl Engine {
                     if layer.kind != Kind::Can && a.get("can_id").is_some() {
                         return Err("CAN ID matching requires a CAN layer".into());
                     }
+                    if !matches!(layer.kind, Kind::J1939Tp | Kind::J1939) && a.get("pgn").is_some()
+                    {
+                        return Err("PGN matching requires a J1939 layer".into());
+                    }
                     vec![id.into()]
                 } else {
                     serde_json::from_value(a.get("layers").cloned().unwrap_or(json!([])))
@@ -523,6 +537,10 @@ impl Engine {
                     .map(crate::config::can_id)
                     .transpose()?
                     .map(crate::config::id_text);
+                let pgn = a
+                    .get("pgn")
+                    .map(|_| j1939::parse(string(&a, "pgn")?))
+                    .transpose()?;
                 let prefix = hex(&bytes(a["prefix"].as_str().unwrap_or(""))?);
                 let request = a["request"].as_u64();
                 Ok(self.analyze_rows(
@@ -536,6 +554,7 @@ impl Engine {
                             dir.is_none_or(|d| row.dir == d)
                                 && can.as_ref().is_none_or(|c| &row.can == c)
                                 && request.is_none_or(|r| row.request == Some(r))
+                                && pgn.is_none_or(|pg| row.pgn == Some(pg))
                                 && row.data.starts_with(&prefix)
                         },
                     ),
@@ -618,7 +637,20 @@ impl Client {
             "interfaces" | "devices" => return Ok(crate::io::discover(method == "devices")),
             "services" => return diag::describe_services(&args),
             "editor_catalog" => return Ok(diag::editor_catalog(diag::protocol(&args)?)),
-            "j1939_decode" => return Ok(crate::j1939::analyze(&bytes(string(&args, "data")?)?)),
+            "j1939_groups" => {
+                return Ok(Value::Array(
+                    commkit_diag_sae_j1939::PGNS
+                        .iter()
+                        .map(|g| json!([j1939::id(g.pgn), j1939::name(g.pgn)]))
+                        .collect(),
+                ));
+            }
+            "j1939_decode" => {
+                return Ok(j1939::analyze(
+                    j1939::parse(string(&args, "pgn")?)?,
+                    &bytes(string(&args, "data")?)?,
+                ));
+            }
             "obd_decode" => return Ok(crate::obd::analyze(&bytes(string(&args, "data")?)?)),
             "request_fields" => {
                 let kind = diag::protocol(&args)?;
@@ -628,6 +660,11 @@ impl Client {
             "encode" => {
                 let kind = diag::protocol(&args)?;
                 let data = diag::encode(kind, string(&args, "service")?, &args["fields"])?;
+                if kind == Kind::J1939 {
+                    return Ok(
+                        json!({"pgn":j1939::id(commkit_diag_sae_j1939::Pgn::REQUEST), "data":hex(&data)}),
+                    );
+                }
                 return Ok(json!({"data": hex(&data)}));
             }
             _ => {}

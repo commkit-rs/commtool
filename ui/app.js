@@ -30,6 +30,7 @@ const num = 'type="number" min="1" max="3600000" step="1"';
 const catalogs = {};
 const standards = { UDS: 'ISO 14229-1', KWP2000: 'ISO 14230-3', 'OBD-II': 'SAE J1979', J1939: 'SAE J1939-73' };
 const protocols = Object.keys(standards);
+const isJ1939 = (n) => n?.type === 'J1939' || n?.type === 'J1939-TP';
 const isDiagnostic = (n) => protocols.includes(n?.type);
 let ws = { name: '', nodes: [], logs: [] },
   live = [],
@@ -719,7 +720,7 @@ function negativeResponse(data, source) {
   return { sid, reason: code + ' · ' + (names[parseInt(code, 16)] || 'Unknown') };
 }
 function diagnosticName(x, source = selected()) {
-  if (source.type === 'J1939') return x.decoded?.name || x.decoded?.warning || '';
+  if (isJ1939(source)) return x.decoded?.name || x.decoded?.warning || '';
   const sid = x.data.slice(0, 2);
   if (sid === '7F') {
     const nrc = negativeResponse(x.data, source);
@@ -731,14 +732,14 @@ function diagnosticName(x, source = selected()) {
   return find(request, source)?.name || 'Unknown';
 }
 function diagnosticDetails(e, source) {
-  if (!isDiagnostic(source) || !['TX', 'RX'].includes(e.dir)) return '';
-  if (source.type === 'J1939') {
+  if (!['TX', 'RX'].includes(e.dir)) return '';
+  if (e.pgn) {
     const d = e.decoded;
     if (!d) return '';
     const line = (label, value) =>
       '<span class="small">' + esc(label) + '</span><span>' + esc(String(value)) + '</span>';
-    if (d.warning) return line('J1939', d.warning);
-    let details = line('PGN ' + d.pgn, d.name);
+    let details = line('PGN ' + e.pgn, d.name);
+    if (d.warning) return details + line('J1939', d.warning);
     const { lamps, dtcs, ...values } = d.values || {};
     for (const [name, lamp] of Object.entries(lamps || {}))
       details += line(name, lamp.status + (lamp.flash === 'None' ? '' : ' · ' + lamp.flash + ' flash'));
@@ -750,6 +751,7 @@ function diagnosticDetails(e, source) {
       details += line(key.replaceAll('_', ' '), typeof value === 'object' ? JSON.stringify(value) : value);
     return details;
   }
+  if (!isDiagnostic(source)) return '';
   const nrc = negativeResponse(e.data, source);
   if (source.type === 'OBD-II' && e.decoded && !nrc) {
     const d = e.decoded;
@@ -787,14 +789,16 @@ function columnLabels(n) {
     time: 'Time',
     dir: 'Dir',
     ...(n.sources
-      ? { layer: 'Layer', id: 'ID / SID' }
+      ? { layer: 'Layer', id: 'ID / SID / PGN' }
       : n.type === 'CAN'
         ? { id: 'CAN ID' }
         : n.type === 'OBD-II'
           ? { id: 'Mode', pid: 'PID / ID', service: 'Parameter', value: 'Value' }
-          : isDiagnostic(n)
-            ? { id: n.type === 'J1939' ? 'PGN' : 'SID', service: 'Service' }
-            : {}),
+          : isJ1939(n)
+            ? { id: 'PGN', service: 'PGN name' }
+            : isDiagnostic(n)
+              ? { id: 'SID', service: 'Service' }
+              : {}),
     bytes: 'Bytes',
     hex: 'Data (hex)',
     ascii: 'Data (ASCII)',
@@ -895,7 +899,7 @@ function trafficCell(key, e, source, noticeColumn) {
       return '<td class="label" title="' + text + '">' + text + '</td>';
     }
     case 'id':
-      if (e.decoded?.pgn) return '<td>' + esc(e.decoded.pgn) + '</td>';
+      if (e.pgn) return '<td title="' + esc(e.decoded?.name) + '">' + esc(e.pgn) + '</td>';
       if (selected().type === 'OBD-II') return '<td>' + esc(e.decoded?.mode || '') + '</td>';
       return '<td>' + esc(e.can || (isDiagnostic(source) ? e.data.slice(0, 2) : '')) + '</td>';
     case 'service': {
@@ -1080,6 +1084,7 @@ function draft() {
   return (drafts[n.type + ':' + n.id] ??= {
     sid: n.type === 'J1939' ? 'FECA' : 'raw',
     manual: '',
+    pgn: '',
     values: {},
     data: '',
     can: ws.nodes.find((t) => t.parent === n.id && t.type === 'ISO-TP')?.tx || '',
@@ -1091,6 +1096,7 @@ function defs(s) {
 }
 function fields() {
   const d = draft();
+  if (selected().type === 'J1939' && d.sid === 'raw') return { service: d.manual, fields: [] };
   return { service: d.sid, fields: defs(d.sid).map(({ default: def }, i) => d.values[d.sid + '_' + i] ?? def) };
 }
 let previewKey = 0;
@@ -1100,7 +1106,7 @@ async function preview() {
   if (!target) return;
   try {
     const data =
-      draft().sid === 'raw'
+      draft().sid === 'raw' && selected().type !== 'J1939'
         ? asHex(draft().manual, true)
         : (await rpc('encode', { ...fields(), protocol: selected().type })).data;
     if (key !== previewKey) return;
@@ -1149,7 +1155,8 @@ function editor() {
     s +=
       '<div class="fields">' +
       (can ? field('CAN ID (hex)', 'canid', d.can, 'short', 'maxlength="10"') : '') +
-      field(can ? 'CAN data (hex)' : n.type === 'J1939-TP' ? 'PGN (3 bytes LE) + data (hex)' : 'Data (hex)', 'rawdata', d.data, 'fill') +
+      (n.type === 'J1939-TP' ? field('PGN (hex)', 'pgn', d.pgn, 'short', 'maxlength="8" list="pg-names"') : '') +
+      field(can ? 'CAN data (hex)' : 'Data (hex)', 'rawdata', d.data, 'fill') +
       act('send', 'Send', 'accent') +
       '</div>';
   } else if (supportsTester && tab === 'tester') {
@@ -1175,7 +1182,9 @@ function editor() {
       '</select></label>';
     s +=
       d.sid === 'raw'
-        ? field(n.type === 'J1939' ? '00 EA 00 + PGN (3 bytes LE)' : 'Request (hex)', 'manual', d.manual, 'fill')
+        ? n.type === 'J1939'
+          ? field('Requested PGN (hex)', 'manual', d.manual, 'fill', 'maxlength="8" list="pg-names"')
+          : field('Request (hex)', 'manual', d.manual, 'fill')
         : '<div class="argfields" style="--count:' +
           count +
           '">' +
@@ -1199,6 +1208,15 @@ function editor() {
       '></label></div>';
   }
   box.innerHTML = s + '</div>';
+  if (isJ1939(n) && !el('pg-names')) {
+    const list = document.createElement('datalist');
+    list.id = 'pg-names';
+    document.body.append(list);
+    attempt(async () => {
+      const groups = await rpc('j1939_groups');
+      for (const [pgn, name] of groups) list.append(new Option(name, pgn));
+    });
+  }
   if (n.type === 'OBD-II' && el('arg0')) {
     const input = el('arg0');
     attempt(async () => {
@@ -1334,15 +1352,16 @@ async function send(keep) {
     const can = n.type === 'CAN',
       diagnostic = isDiagnostic(n);
     const args = diagnostic
-      ? d.sid === 'raw'
+      ? d.sid === 'raw' && n.type !== 'J1939'
         ? { data: asHex(d.manual) }
         : fields()
       : { data: asHex(d.data, can), can_id: can ? address(d.can) : '' };
+    if (n.type === 'J1939-TP') args.pgn = d.pgn;
     const result = await rpc('send', { ...args, layer: n.id, revision });
     if (!diagnostic) {
       const list = (history[n.id] ??= []);
-      if (list[0]?.data !== args.data || list[0]?.can !== args.can_id)
-        list.unshift({ can: args.can_id, data: args.data });
+      if (list[0]?.data !== args.data || list[0]?.can !== args.can_id || list[0]?.pgn !== result.pgn)
+        list.unshift({ can: args.can_id, pgn: result.pgn, data: args.data });
       list.length = Math.min(list.length, 100);
       d.index = -1;
       if (!keep && selection === n.id && clean(d.data) === clean(args.data)) {
@@ -1366,10 +1385,11 @@ function recall(diff) {
   const d = draft(),
     list = history[selection] || [];
   if (!list.length) return;
-  if (d.index === -1) d.before = { can: d.can, data: d.data };
+  if (d.index === -1) d.before = { can: d.can, pgn: d.pgn, data: d.data };
   d.index = Math.max(-1, Math.min(list.length - 1, d.index + diff));
   Object.assign(d, d.index === -1 ? d.before : list[d.index]);
   if (el('canid')) el('canid').value = d.can;
+  if (el('pgn')) el('pgn').value = d.pgn;
   el('rawdata').value = d.data;
 }
 async function duplicate(row) {
@@ -1379,8 +1399,12 @@ async function duplicate(row) {
   const n = selected(),
     d = draft();
   tab = 'send';
-  if (isDiagnostic(n)) {
-    const sid = n.type === 'J1939' ? e.decoded?.requested : e.data.slice(0, 2);
+  if (n.type === 'J1939') {
+    const requested = e.decoded?.requested || e.pgn;
+    d.manual = requested || '';
+    d.sid = find(requested) ? requested : 'raw';
+  } else if (isDiagnostic(n)) {
+    const sid = e.data.slice(0, 2);
     const values = e.dir === 'TX' && find(sid)
       ? await rpc('request_fields', { protocol: n.type, data: e.data })
       : null;
@@ -1392,6 +1416,7 @@ async function duplicate(row) {
     d.data = e.data;
     d.index = -1;
     if (n.type === 'CAN') d.can = e.can;
+    if (n.type === 'J1939-TP') d.pgn = e.pgn;
   }
   editor();
   (el('rawdata') || el('manual') || el('arg0'))?.focus({ preventScroll: true });
@@ -2184,8 +2209,8 @@ r.addEventListener('input', (e) => {
     val = e.target.value;
   if (modal || id === 'termLine') return;
   const d = draft();
-  if (id === 'rawdata' || id === 'canid') {
-    d[id === 'rawdata' ? 'data' : 'can'] = val;
+  if (id === 'rawdata' || id === 'canid' || id === 'pgn') {
+    d[{ rawdata: 'data', canid: 'can', pgn: 'pgn' }[id]] = val;
     d.index = -1;
   }
   if (id === 'manual') d.manual = val;
@@ -2250,7 +2275,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.target.tagName !== 'INPUT') return;
-  const raw = ['rawdata', 'canid'].includes(e.target.id);
+  const raw = ['rawdata', 'canid', 'pgn'].includes(e.target.id);
   if (raw && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
     e.preventDefault();
     recall(e.key === 'ArrowUp' ? 1 : -1);

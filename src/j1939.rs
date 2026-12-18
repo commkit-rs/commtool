@@ -1,9 +1,10 @@
 //! J1939-specific routing and presentation shared by the workbench and MCP.
 use crate::{
     Result,
+    channel::Message,
     config::{Layer, hex, hex_digits},
 };
-use commkit::{Instant, Transport, TxStatus, TxToken};
+use commkit::{Instant, TxStatus, TxToken};
 use commkit_diag_sae_j1939::{
     J1939Transport, Mode, Pgn,
     diagnostic::{self as dm, Diagnostic},
@@ -27,12 +28,32 @@ pub fn addresses(l: &Layer) -> Result<(u8, u8)> {
 pub fn id(pg: Pgn) -> String {
     format!("{:04X}", pg.raw())
 }
-pub fn descriptor(s: &str) -> Result<dm::Service> {
-    u32::from_str_radix(hex_digits(s), 16)
+pub fn parse(s: &str) -> Result<Pgn> {
+    let digits = hex_digits(s.trim());
+    if digits.len() > 6 || !digits.bytes().all(|v| v.is_ascii_hexdigit()) {
+        return Err("Invalid J1939 PGN".into());
+    }
+    u32::from_str_radix(digits, 16)
         .ok()
         .and_then(|n| Pgn::new(n).ok())
-        .and_then(dm::service)
-        .ok_or("Unknown J1939 PGN".into())
+        .ok_or("Expected a valid J1939 PGN in hex".into())
+}
+pub mod optional_pgn {
+    use super::{Pgn, id, parse};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(pg: &Option<Pgn>, s: S) -> Result<S::Ok, S::Error> {
+        pg.map(id).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Pgn>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .as_deref()
+            .map(parse)
+            .transpose()
+            .map_err(D::Error::custom)
+    }
+}
+pub fn descriptor(s: &str) -> Result<dm::Service> {
+    dm::service(parse(s)?).ok_or("Unknown J1939 PGN".into())
 }
 pub fn catalog(editor: bool) -> Value {
     Value::Array(
@@ -49,18 +70,16 @@ pub fn catalog(editor: bool) -> Value {
     )
 }
 pub fn requested(data: &[u8]) -> Result<Pgn> {
-    let (Pgn::REQUEST, payload) = Pgn::split(data).map_err(|_| "Invalid PGN")? else {
-        return Err(
-            "Use a PGN request (00 EA 00 + PGN little-endian), or send data on J1939-TP".into(),
-        );
-    };
-    Pgn::parse(payload).map_err(|_| "Expected three requested PGN bytes".into())
+    Pgn::parse(data).map_err(|_| "Expected three requested PGN bytes".into())
 }
-pub fn analyze(data: &[u8]) -> Value {
-    let Ok((pg, b)) = Pgn::split(data) else {
-        return json!({"warning":"Invalid J1939 PGN"});
-    };
-    let name = |p| dm::service(p).map_or_else(|| format!("PGN {}", id(p)), |s| s.name.to_owned());
+pub fn name(pg: Pgn) -> String {
+    match pg.group() {
+        Some(g) if !g.acronym.is_empty() => format!("{} · {}", g.acronym, g.name),
+        Some(g) => g.name.to_owned(),
+        None => format!("PGN {}", id(pg)),
+    }
+}
+pub fn analyze(pg: Pgn, b: &[u8]) -> Value {
     let mut out = json!({"pgn":id(pg),"name":name(pg),"raw":hex(b)});
     let value = match dm::decode(pg, b) {
         Err(e) => {
@@ -73,6 +92,7 @@ pub fn analyze(data: &[u8]) -> Value {
             return out;
         }
         Ok(Diagnostic::Ack(ack)) => {
+            out["requested"] = json!(id(ack.pgn));
             out["name"] = json!(format!("{:?} ACK · {}", ack.ack, name(ack.pgn)));
             json!({"ack":format!("{:?}",ack.ack),"requested":id(ack.pgn),"address":format!("{:02X}",ack.address)})
         }
@@ -207,7 +227,7 @@ impl Route {
         f: CanFrame,
         at: Instant,
         seq: u64,
-        ready: &mut Vec<(Vec<u8>, Vec<u64>, bool)>,
+        ready: &mut Vec<(Message, Vec<u64>, bool)>,
     ) -> Result<()> {
         let reverse = !self.host.accepts(&f);
         let endpoint = if reverse {
@@ -233,14 +253,14 @@ impl Route {
             }
             frames.push(seq);
         }
-        while let Some(data) = endpoint.received() {
+        while let Some(msg) = endpoint.received() {
             let mut ids = if before.is_some() && after.is_none() {
                 std::mem::take(frames)
             } else {
                 vec![]
             };
             ids.push(seq);
-            ready.push((data.to_vec(), ids, reverse));
+            ready.push((Message::J1939(msg.map(<[u8]>::to_vec)), ids, reverse));
             endpoint.release_received();
         }
         Ok(())

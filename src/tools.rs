@@ -19,6 +19,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let layer = json!({"type":"string","description":"Stable layer ID. For new layers choose 1-64 letters, digits, underscores or hyphens."});
     let text = json!({"type":"string"});
     let flag = json!({"type":"boolean"});
+    let pgn = json!({"type":"string","description":"J1939 parameter group number in hex, e.g. FECA. Data contains payload bytes only."});
     let can_id = json!({"type":"string","description":"Hex CAN ID. Use 3 digits for standard, 8 for extended."});
     let filters = json!({"type":["array","null"],"description":"CAN only. Null accepts all. Empty array subscribes only to transport traffic. Up to 16 hex ID and mask pairs. A mask of 7FF matches one standard ID, 1FFFFFFF one extended ID.",
                   "items":{"type":"object","required":["id","mask"],"additionalProperties":false,"properties":{"id":can_id,"mask":text}}});
@@ -130,7 +131,7 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "transport_configure",
-        "Create or patch an ISO-TP, J1939-TP or COBS channel. Supply type and parent interface ID on creation. ISO-TP requires CAN, defaults to TX 7E0 and RX 7E8, with independent fd (default false). J1939-TP uses CAN with assigned local tx and peer rx hex source addresses (defaults F9 and 00). J1939-TP defaults to classic J1939-21 even on an FD interface. Set fd=true on the transport for J1939-22. Set broadcast for global raw transport sends (BAM for long data). Diagnostic requests remain peer-specific. Prefix each message with the three-byte little-endian PGN. COBS requires UART. Passive channels only observe.",
+        "Create or patch an ISO-TP, J1939-TP or COBS channel. Supply type and parent interface ID on creation. ISO-TP requires CAN, defaults to TX 7E0 and RX 7E8, with independent fd (default false). J1939-TP uses CAN with assigned local tx and peer rx hex source addresses (defaults F9 and 00). J1939-TP defaults to classic J1939-21 even on an FD interface. Set fd=true on the transport for J1939-22. Set broadcast for global raw transport sends (BAM for long data). Diagnostic requests remain peer-specific. Supply pgn separately from data on J1939-TP. COBS requires UART. Passive channels only observe.",
         json!({"layer":layer,"type":{"type":"string","enum":["ISO-TP","COBS","J1939-TP"]},"name":text,
                "parent":layer,"tx":can_id,"rx":can_id,"broadcast":flag,"fd":flag,"passive":flag,"revision":number}),
         &["layer"],
@@ -187,9 +188,9 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "j1939_decode",
-        "Decode a J1939 message including its three-byte little-endian PGN prefix. Example CA FE 00 00 FF 00 00 00 00 FF FF.",
-        json!({"data":hex}),
-        &["data"],
+        "Decode a J1939 message. Example pgn FECA with data 00 FF 00 00 00 00 FF FF.",
+        json!({"pgn":pgn,"data":hex}),
+        &["pgn", "data"],
     );
     add(
         "obd_decode",
@@ -205,13 +206,13 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "send",
-        "Send hex data on any active layer. CAN also requires can_id. Diagnostics can instead use service and fields. Returns acceptance plus an after cursor for receive. Set wait_ms to wait for confirmed frame/message TX (seq), or the matched diagnostic outcome. Defaults to asynchronous.",
-        json!({"layer":layer,"data":hex,"can_id":can_id,"service":sid,"fields":fields,"revision":number,"wait_ms":wait}),
+        "Send hex data on any active layer. CAN also requires can_id. J1939-TP requires pgn. J1939 diagnostics send Request (EA00) with the requested PGN as three little-endian payload bytes. Diagnostics can instead use service and fields. Returns acceptance plus an after cursor for receive. Set wait_ms to wait for confirmed frame/message TX (seq), or the matched diagnostic outcome. Defaults to asynchronous.",
+        json!({"layer":layer,"data":hex,"can_id":can_id,"pgn":pgn,"service":sid,"fields":fields,"revision":number,"wait_ms":wait}),
         &["layer"],
     );
     add(
         "diagnostic_request",
-        "Send one UDS, KWP2000, OBD-II or J1939 request and await its matched result including response data and any NRC. Use raw data OR service and ordered fields. Default wait_ms 10000. If waiting, continue with request_result using request. Never repeat a send just to poll.",
+        "Send one UDS, KWP2000, OBD-II or J1939 request and await its matched result including response data and any NRC. Use raw data OR service and ordered fields. For J1939, service is the requested hex PGN or data is its three little-endian bytes. Default wait_ms 10000. If waiting, continue with request_result using request. Never repeat a send just to poll.",
         json!({"layer":layer,"data":hex,"service":sid,"fields":fields,"revision":number,"wait_ms":wait}),
         &["layer"],
     );
@@ -231,14 +232,14 @@ pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         "trace_read",
         "Read trace entries in sequence order. Backfilled entries can have earlier timestamps. Page with the returned cursor as after. Check lost for evicted records.",
         json!({"after":number,"limit":number,"layers":{"type":"array","items":layer},"dir":{"type":"string","enum":["RX","TX","ERR","INFO"]},
-               "can_id":can_id,"prefix":hex,"request":number,"wait_ms":wait,"revision":number}),
+               "can_id":can_id,"pgn":pgn,"prefix":hex,"request":number,"wait_ms":wait,"revision":number}),
         &[],
     );
     add(
         "receive",
-        "Wait for a frame, transport message or diagnostic event on one layer. Defaults to RX, from now, one event, 1000 ms. Pass after from send or a previous cursor to include already-arrived events. Optional hex prefix and CAN ID filters. Empty events on timeout.",
+        "Wait for a frame, transport message or diagnostic event on one layer. Defaults to RX, from now, one event, 1000 ms. Pass after from send or a previous cursor to include already-arrived events. Optional payload prefix, PGN and CAN ID filters. Empty events on timeout.",
         json!({"layer":layer,"after":number,"limit":number,"dir":{"type":"string","enum":["RX","TX","ERR","INFO"]},
-               "can_id":can_id,"prefix":hex,"request":number,"wait_ms":wait,"revision":number}),
+               "can_id":can_id,"pgn":pgn,"prefix":hex,"request":number,"wait_ms":wait,"revision":number}),
         &["layer"],
     );
     add(
@@ -401,6 +402,9 @@ pub fn call(client: &Client, name: &str, mut args: Value, cancelled: &AtomicBool
             if result["status"] != "waiting" || remaining().is_zero() {
                 if let Some(ack) = sent {
                     result["sent"] = ack["data"].clone();
+                    if let Some(pgn) = ack.get("pgn") {
+                        result["sent_pgn"] = pgn.clone();
+                    }
                     result["after"] = ack["after"].clone();
                 }
                 return Ok(result);

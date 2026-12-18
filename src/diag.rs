@@ -1,6 +1,7 @@
 //! Service descriptors, field validation and exchange timing shared by GUI and MCP.
 use crate::{
     Result,
+    channel::Message,
     config::{Kind, Layer, bytes, hex},
     j1939, kwp, obd, uds,
 };
@@ -199,7 +200,7 @@ pub fn encode(kind: Kind, sid: &str, fields: &Value) -> Result<Vec<u8>> {
         if fields.as_array().is_none_or(|a| !a.is_empty()) {
             return Err("J1939 PGN requests take no fields".into());
         }
-        return Ok(j1939::descriptor(sid)?.request().to_vec());
+        return Ok(j1939::parse(sid)?.request().data.to_vec());
     }
     let service = descriptor(kind, sid)?;
     let values = fields
@@ -335,22 +336,24 @@ impl Exchange {
         })
     }
     // Ignore unrelated traffic. NRC 78 never moves the absolute deadline.
-    pub fn accept(&mut self, reply: &[u8], local: Option<u8>) -> Option<&'static str> {
+    pub fn accept(&mut self, message: &Message, local: Option<u8>) -> Option<&'static str> {
         if self.deadline == 0 {
             return None;
         }
         if let Some(pg) = self.requested {
-            use commkit_diag_sae_j1939::{
-                Pgn,
-                diagnostic::{Ack, response},
+            use commkit_diag_sae_j1939::diagnostic::{Ack, response};
+            let Message::J1939(msg) = message else {
+                return None;
             };
+            let reply = msg.borrowed();
             return match response(pg, local?, reply) {
                 Ok(Some(Ack::Positive)) => Some("positive"),
                 Ok(Some(_)) => Some("negative"),
-                Err(_) if Pgn::split(reply).is_ok_and(|(p, _)| p == pg) => Some("invalid"),
+                Err(_) if reply.pgn == pg => Some("invalid"),
                 _ => None,
             };
         }
+        let reply = message.data();
         let sid = self.data[0];
         let escape = self.kind == Kind::Kwp && sid == 0x80;
         if reply.starts_with(&[0x7f, sid]) {
@@ -397,11 +400,13 @@ impl Exchange {
         }
         Some("positive")
     }
-    pub fn result(&self, status: &str, reply: &[u8]) -> Value {
+    pub fn result(&self, status: &str, message: &Message) -> Value {
+        let reply = message.data();
         if let Some(pg) = self.requested {
-            let mut result = json!({"request":self.id,"status":status,"data":hex(reply),"periodic":false,"pgn":j1939::id(pg)});
-            if !reply.is_empty() {
-                result["decoded"] = j1939::analyze(reply)
+            let mut result = json!({"request":self.id,"status":status,"data":hex(reply),"periodic":false,"requested":j1939::id(pg)});
+            if let Some(actual) = message.pgn() {
+                result["pgn"] = json!(j1939::id(actual));
+                result["decoded"] = j1939::analyze(actual, reply)
             }
             return result;
         }

@@ -234,10 +234,16 @@ impl Workspace {
                         || match c {
                             Column::Layer => !mixed,
                             Column::Id => {
-                                !mixed && !matches!(kind, Some(Can | Uds | Kwp | Obd | J1939))
+                                !mixed
+                                    && !matches!(
+                                        kind,
+                                        Some(Can | Uds | Kwp | Obd | J1939 | J1939Tp)
+                                    )
                             }
                             Column::Pid | Column::Value => kind != Some(Obd),
-                            Column::Service => !kind.is_some_and(Kind::diagnostic),
+                            Column::Service => {
+                                kind != Some(J1939Tp) && !kind.is_some_and(Kind::diagnostic)
+                            }
                             _ => false,
                         }
                 })

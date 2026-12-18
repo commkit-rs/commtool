@@ -1,4 +1,5 @@
 use crate::{
+    channel::Message,
     config::{hex, id_text},
     io::Packet,
 };
@@ -54,6 +55,12 @@ pub struct Event {
     pub id: String,
     pub dir: String,
     pub data: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::j1939::optional_pgn"
+    )]
+    pub pgn: Option<commkit_diag_sae_j1939::Pgn>,
     pub can: String,
     pub frames: Vec<u64>,
     pub note: String,
@@ -243,7 +250,7 @@ impl Trace {
         &mut self,
         id: &str,
         dir: &'static str,
-        data: &[u8],
+        message: &Message,
         frames: &[u64],
         note: &str,
         request: Option<u64>,
@@ -253,7 +260,8 @@ impl Trace {
             time: self.timestamp_us(),
             id: id.into(),
             dir: dir.into(),
-            data: hex(data),
+            data: hex(message.data()),
+            pgn: message.pgn(),
             frames: frames.into(),
             note: note.into(),
             request,
@@ -282,6 +290,7 @@ impl Trace {
             id: id.into(),
             dir: dir.into(),
             data: hex(p.data()),
+            pgn: None,
             can: frame.map_or_default(|f| id_text(f.id)),
             frames: vec![],
             note: String::new(),
@@ -291,8 +300,11 @@ impl Trace {
             rtr: frame.is_some_and(|f| f.rtr),
         })
     }
+    pub fn info(&mut self, id: &str, note: &str) {
+        self.record(id, "INFO", &Message::EMPTY, &[], note, None);
+    }
     pub fn error(&mut self, id: &str, note: &str) {
-        self.record(id, "ERR", &[], &[], note, None);
+        self.record(id, "ERR", &Message::EMPTY, &[], note, None);
     }
     fn layers(&self, mut ids: Vec<String>) -> Vec<&VecDeque<u64>> {
         ids.sort_unstable();

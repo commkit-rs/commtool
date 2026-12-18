@@ -335,7 +335,7 @@ impl Bus {
                 self.error = None;
                 self.error_passive = false;
                 self.check_at = 0;
-                trace.record(&self.cfg.id, "INFO", &[], &[], "CAN recovered", None);
+                trace.info(&self.cfg.id, "CAN recovered");
             }
             Err(reason) => {
                 self.fault(reason, trace);
@@ -474,14 +474,7 @@ impl Bus {
                 if self.error_passive {
                     self.fault("CAN state: ErrorPassive".into(), trace);
                 } else {
-                    trace.record(
-                        &self.cfg.id,
-                        "INFO",
-                        &[],
-                        &[],
-                        "CAN state: ErrorActive",
-                        None,
-                    );
+                    trace.info(&self.cfg.id, "CAN state: ErrorActive");
                     self.error = None;
                 }
             }

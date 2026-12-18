@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    config::{Workspace, can_id, id_text},
+    config::{Kind, Workspace, bytes, can_id, id_text},
     trace::{BufferLimits, Capture, Event, Trace},
 };
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,9 @@ struct Header {
 pub fn write_log(w: &mut impl Write, workspace: Workspace, capture: &Capture) -> Result<()> {
     let header = Header {
         format: "commtool".into(),
-        version: if capture.iter().is_sorted_by_key(|e| e.time) {
+        version: if capture.iter().any(|e| e.pgn.is_some()) {
+            3
+        } else if capture.iter().is_sorted_by_key(|e| e.time) {
             1
         } else {
             2
@@ -107,13 +109,20 @@ pub fn read_log(r: impl Read, limits: BufferLimits) -> Result<(Workspace, Trace,
         .map_err(|e| e.to_string())?;
     let h: Header =
         serde_json::from_slice(&line).map_err(|e| format!("Invalid log header: {e}"))?;
-    if h.format != "commtool" || !matches!(h.version, 1 | 2) || h.lost >= (1 << 53) {
+    if h.format != "commtool" || !matches!(h.version, 1..=3) || h.lost >= (1 << 53) {
         return Err("Unsupported log format or version".into());
     }
     h.workspace.validate()?;
     if h.rows > limits.rows {
         return Err(limits.too_small());
     }
+    let j1939: std::collections::HashSet<_> = h
+        .workspace
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, Kind::J1939 | Kind::J1939Tp))
+        .map(|n| n.id.as_str())
+        .collect();
     let mut trace = Trace::with_limits(limits);
     let mut time = 0;
     let mut request = 0;
@@ -123,13 +132,31 @@ pub fn read_log(r: impl Read, limits: BufferLimits) -> Result<(Workspace, Trace,
             .take(1024 * 1024)
             .read_until(b'\n', &mut line)
             .map_err(|e| e.to_string())?;
-        let row: Event =
+        let mut row: Event =
             serde_json::from_slice(&line).map_err(|e| format!("Invalid log row {i}: {e}"))?;
         if !valid(&row)
             || (h.version == 1 && row.time < time)
             || (i > 1 && row.seq != trace.seq() + 1)
         {
             return Err(format!("Invalid log data or order at row {i}"));
+        }
+        // Versions 1 and 2 stored a PGN prefix on assembled J1939 rows only.
+        let assembled = j1939.contains(row.id.as_str()) && row.can.is_empty();
+        if h.version < 3 && assembled && !row.data.is_empty() {
+            let prefix = row
+                .data
+                .get(..8)
+                .ok_or_else(|| format!("Missing PGN at row {i}"))?;
+            row.pgn = Some(
+                commkit_diag_sae_j1939::Pgn::parse(&bytes(prefix)?)
+                    .map_err(|_| format!("Invalid PGN at row {i}"))?,
+            );
+            row.data.drain(..9.min(row.data.len()));
+        }
+        if row.pgn.is_some() && !row.can.is_empty()
+            || assembled && matches!(row.dir.as_str(), "TX" | "RX") && row.pgn.is_none()
+        {
+            return Err(format!("Invalid PGN metadata at row {i}"));
         }
         time = row.time;
         request = request.max(row.request.unwrap_or_default());
