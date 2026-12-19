@@ -38,7 +38,7 @@ impl App {
                         controls: None,
                         page: Value::Null,
                         bits: false,
-                        delta: false,
+                        delta: true,
                         keep: 1000,
                         duration: 5000,
                         byte: false,
@@ -175,7 +175,7 @@ impl Monitor {
                     separator(ui);
                     controls(ui, &mut self.controls, "passive", "View", |ui| {
                         ui.checkbox(&mut self.bits, "Show bits");
-                        mode_picker(ui, "Mode", &mut self.delta, ["Normal", "Delta"]);
+                        mode_picker(ui, "Mode", &mut self.delta, ["Standard", "Delta"]);
                         ms(ui, "Delta hold", &mut self.keep);
                     });
                     controls(ui, &mut self.controls, "hide", "Muting", |ui| {
@@ -196,7 +196,7 @@ impl Monitor {
                             action = "clear";
                         }
                         ui.checkbox(&mut self.hide, "Hide in Delta view");
-                        ui.checkbox(&mut self.mute, "Mute in Normal view");
+                        ui.checkbox(&mut self.mute, "Mute in Standard view");
                     });
                     controls(ui, &mut self.controls, "clock", "Expiration", |ui| {
                         ui.checkbox(&mut self.expire, "Remove inactive IDs");
@@ -240,7 +240,7 @@ impl Monitor {
                     } else {
                         "Disconnected"
                     });
-                    ui.weak(if self.delta { "Delta" } else { "Normal" });
+                    ui.weak(if self.delta { "Delta" } else { "Standard" });
                     ui.colored_label(c.warn, &self.error);
                 });
             });
