@@ -8,28 +8,15 @@ on:
 permissions:
   contents: read
 
-jobs:
-  revisions:
-    if: ${{ !github.event.deleted }}
-    runs-on: ubuntu-24.04
-    outputs:
-      commits: ${{ steps.plan.outputs.commits }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - id: plan
-        name: Select each pushed commit or the tagged revision
-        run: cargo xtask plan
+concurrency:
+  group: commtool-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
+jobs:
   release:
-    needs: revisions
-    strategy:
-      fail-fast: false
-      matrix:
-        commit: ${{ fromJSON(needs.revisions.outputs.commits) }}
+    if: ${{ !github.event.deleted }}
     permissions:
       contents: write
     uses: ./.github/workflows/package.yml
     with:
-      revision: ${{ matrix.commit }}
+      revision: ${{ github.sha }}

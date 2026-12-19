@@ -1,38 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::Path,
-};
+use std::{fs, path::Path};
 use xshell::{Shell, cmd};
-
-pub fn plan(sh: &Shell) -> Result<()> {
-    let mut commits = Vec::new();
-    if sh.var("GITHUB_REF_TYPE")? == "branch" {
-        let push: serde_json::Value =
-            serde_json::from_str(&sh.read_file(sh.var("GITHUB_EVENT_PATH")?)?)?;
-        if let Some(pushed) = push["commits"].as_array() {
-            for commit in pushed {
-                commits.push(
-                    commit["id"]
-                        .as_str()
-                        .context("Missing commit ID")?
-                        .to_owned(),
-                );
-            }
-        }
-    }
-    let head = sh.var("GITHUB_SHA")?;
-    if !commits.contains(&head) {
-        commits.push(head);
-    }
-    let mut output = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(sh.var("GITHUB_OUTPUT")?)?;
-    writeln!(output, "commits={}", serde_json::to_string(&commits)?)?;
-    Ok(())
-}
 
 const PACKAGES: [&str; 4] = [
     "Windows-x64-Setup.exe",
@@ -47,20 +15,26 @@ pub fn publish(sh: &Shell, dry_run: bool) -> Result<()> {
         revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid revision"
     );
-    let (tag, label, flags) = if sh.var("GITHUB_REF_TYPE")? == "tag" {
-        let tag = sh.var("GITHUB_REF_NAME")?;
-        let label = tag.replace(
-            |c: char| !c.is_ascii_alphanumeric() && !".-+_".contains(c),
-            "_",
-        );
-        (tag, label, vec!["--verify-tag"])
+    let (tag, flags) = if sh.var("GITHUB_REF_TYPE")? == "tag" {
+        (sh.var("GITHUB_REF_NAME")?, vec!["--verify-tag"])
     } else {
+        let version = crate::package::version(sh)?;
+        // Use the commit's UTC time so retries resolve to the same release.
+        let datetime = cmd!(
+            sh,
+            "git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S {revision}"
+        )
+        .env("TZ", "UTC")
+        .read()?;
         (
-            format!("pre-{revision}"),
-            format!("pre-{}", &revision[..12]),
+            format!("pre-{version}-{datetime}-{}", &revision[..7]),
             vec!["--target", &revision, "--prerelease", "--latest=false"],
         )
     };
+    let label = tag.replace(
+        |c: char| !c.is_ascii_alphanumeric() && !".-+_".contains(c),
+        "_",
+    );
 
     let dist = Path::new("target/dist");
     let stage = sh.create_temp_dir()?;

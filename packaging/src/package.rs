@@ -5,15 +5,22 @@ use std::{
 };
 use xshell::{Shell, cmd};
 
+pub fn version(sh: &Shell) -> Result<String> {
+    let manifest = sh.read_file("Cargo.toml")?.parse::<toml::Table>()?;
+    manifest
+        .get("package")
+        .and_then(|package| package.get("version"))
+        .and_then(|version| version.as_str())
+        .map(str::to_owned)
+        .context("Missing package version")
+}
+
 pub fn build(sh: &Shell, portable_only: bool) -> Result<()> {
     sh.create_dir("target/dist")?;
-    let manifest = sh.read_file("Cargo.toml")?.parse::<toml::Table>()?;
-    let version = manifest["package"]["version"]
-        .as_str()
-        .context("Missing package version")?;
+    let version = version(sh)?;
     match env::consts::OS {
-        "windows" => windows(sh, version, portable_only),
-        "macos" => macos(sh, version),
+        "windows" => windows(sh, &version, portable_only),
+        "macos" => macos(sh, &version),
         "linux" => linux(sh),
         os => bail!("No Commtool package for {os}"),
     }

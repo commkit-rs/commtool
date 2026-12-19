@@ -14,10 +14,9 @@ fn main() -> Result<()> {
     match args.as_slice() {
         ["package"] => package::build(&sh, false),
         ["portable"] if cfg!(windows) => package::build(&sh, true),
-        ["plan"] => ci::plan(&sh),
         ["publish"] => ci::publish(&sh, false),
         ["publish", "--dry-run"] => ci::publish(&sh, true),
-        _ => bail!("Usage: cargo xtask package | portable | plan | publish [--dry-run]"),
+        _ => bail!("Usage: cargo xtask package | portable | publish [--dry-run]"),
     }
 }
 
