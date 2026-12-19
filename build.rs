@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pixmap
     };
     let render = |tree: &usvg::Tree, size| -> Vec<u8> {
-        // Both ICO and Tao expect straight alpha.
+        // Both ICO and egui expect straight alpha.
         rasterize(tree, size, size)
             .pixels()
             .iter()
@@ -32,13 +32,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect()
     };
-    let target = env::var("CARGO_CFG_TARGET_OS")?;
-    if target == "linux" {
-        fs::write(out.join("commkit.rgba"), render(&logo, 64))?;
-        fs::write(out.join("catfish.rgba"), render(&catfish, 64))?;
+    fs::write(out.join("commkit.rgba"), render(&logo, 64))?;
+    fs::write(out.join("catfish.rgba"), render(&catfish, 64))?;
+    for entry in fs::read_dir("resources")? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|s| s == "svg") {
+            let svg = fs::read_to_string(&path)?.replace("currentColor", "#ffffff");
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())?;
+            fs::write(
+                out.join(path.file_name().unwrap()).with_extension("mask"),
+                render(&tree, 48),
+            )?;
+        }
     }
     #[cfg(windows)]
-    if target == "windows" {
+    if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
         for (name, tree) in [("commkit", &logo), ("catfish", &catfish)] {
             let mut icons = IconDir::new(ResourceType::Icon);

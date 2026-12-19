@@ -14,7 +14,7 @@ keywords = ["can", "iso-tp", "uds", "diagnostics", "mcp"]
 [features]
 default = ["desktop"]
 desktop = [
-    "dep:tao", "dep:wry", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource",
+    "dep:eframe", "dep:egui_taffy", "dep:rfd", "dep:ico", "dep:resvg", "dep:winresource",
     "dep:windows-sys", "dep:pcap-file", "dep:ureq", "dep:toml", "dep:semver", "dep:open",
 ]
 
@@ -36,8 +36,8 @@ serde_json = "1"
 interprocess = { version = "2.4", features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "signal", "time"] }
 time = { version = "0.3", features = ["local-offset"] }
-tao = { version = "0.34", optional = true }
-wry = { version = "0.53", optional = true }
+egui_taffy = { version = "0.10", optional = true }
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 rfd = { version = "0.15", optional = true }
 pcap-file = { version = "3", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }

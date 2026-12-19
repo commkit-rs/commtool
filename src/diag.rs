@@ -129,7 +129,7 @@ pub fn protocol(args: &Value) -> Result<Kind> {
         _ => Err("Expected UDS, KWP2000, OBD-II or J1939".into()),
     }
 }
-fn specs(kind: Kind) -> &'static [ServiceSpec] {
+pub(crate) fn specs(kind: Kind) -> &'static [ServiceSpec] {
     match kind {
         Kind::Uds => uds::SERVICES,
         Kind::Kwp => kwp::SERVICES,

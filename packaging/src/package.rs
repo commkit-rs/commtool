@@ -60,25 +60,6 @@ fn windows(sh: &Shell, version: &str, portable_only: bool) -> Result<()> {
     } else {
         PathBuf::from("ISCC.exe")
     };
-    let bootstrap = "target/MicrosoftEdgeWebview2Setup.exe";
-    if !sh.path_exists(bootstrap) {
-        cmd!(sh, "curl.exe -fsSL --retry 3 -o {bootstrap} https://go.microsoft.com/fwlink/p/?LinkId=2124703").run()?;
-    }
-    // Verify the downloaded Microsoft runtime before including it in our unsigned installer.
-    let verify = sh
-        .read_dir(programs.join("Windows Kits/10/bin"))?
-        .into_iter()
-        .map(|dir| dir.join("x64/signtool.exe"))
-        .filter(|path| path.is_file())
-        .max()
-        .context("The Windows SDK is required to verify WebView2")?;
-    let signature = cmd!(sh, "{verify} verify /pa /v {bootstrap}").read()?;
-    ensure!(
-        signature
-            .lines()
-            .any(|line| line.trim() == "Issued to: Microsoft Corporation"),
-        "Unexpected WebView2 publisher"
-    );
     cmd!(
         sh,
         "{compiler} /DAppVersion={version} /DAppAssets={assets} packaging/windows/installer.iss"
@@ -154,7 +135,6 @@ fn linux(sh: &Shell) -> Result<()> {
     let temp = sh.create_temp_dir()?;
     let tools = temp.path();
     let deploy = tools.join("linuxdeploy");
-    let gtk = tools.join("linuxdeploy-plugin-gtk.sh");
     let version = "1-alpha-20251107-1";
     let url = format!(
         "https://github.com/linuxdeploy/linuxdeploy/releases/download/{version}/linuxdeploy-x86_64.AppImage"
@@ -165,16 +145,7 @@ fn linux(sh: &Shell) -> Result<()> {
             == "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d",
         "linuxdeploy checksum mismatch"
     );
-    let url = "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh";
-    cmd!(sh, "curl -fsSL --retry 3 -o {gtk} {url}").run()?;
-    // The GTK plugin writes an unconditional AppRun hook. Let our launcher
-    // source it only when using the bundled desktop stack.
-    let plugin = sh.read_file(&gtk)?;
-    sh.write_file(
-        &gtk,
-        format!("{plugin}\nmv \"$APPDIR/apprun-hooks/linuxdeploy-plugin-gtk.sh\" \"$APPDIR/gtk-settings.sh\"\n"),
-    )?;
-    cmd!(sh, "chmod +x {deploy} {gtk}").run()?;
+    cmd!(sh, "chmod +x {deploy}").run()?;
 
     let app = tools.join("AppDir");
     let png = tools.join("commtool.png");
@@ -182,25 +153,11 @@ fn linux(sh: &Shell) -> Result<()> {
     let docs = sh.create_dir(app.join("usr/share/doc/commtool"))?;
     sh.copy_file("LICENSE", docs.join("LICENSE"))?;
 
-    // WebKit spawns helpers which ELF dependency discovery cannot find.
-    let webkit = Path::new("/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1");
-    for helper in ["WebKitWebProcess", "WebKitNetworkProcess"] {
-        ensure!(webkit.join(helper).is_file(), "Missing {helper}");
-    }
-    let lib = sh.create_dir(app.join("usr/lib/x86_64-linux-gnu"))?;
-    cmd!(sh, "cp -a {webkit} {lib}").run()?;
-    sh.create_dir(app.join("usr/lib/gio/modules"))?;
-    sh.create_dir(app.join("apprun-hooks"))?;
-    sh.copy_file(
-        "packaging/linux/runtime.sh",
-        app.join("apprun-hooks/runtime.sh"),
-    )?;
-
     let image = env::current_dir()?.join("target/dist/Commtool-Linux-x86_64.AppImage");
     let path = format!("{}:{}", tools.display(), sh.var("PATH")?);
-    cmd!(sh,"{deploy} --appdir {app} --executable target/release/commtool --desktop-file packaging/linux/commtool.desktop --icon-file {png} --plugin gtk --output appimage")
+    cmd!(sh,"{deploy} --appdir {app} --executable target/release/commtool --desktop-file packaging/linux/commtool.desktop --icon-file {png} --output appimage")
         .env("PATH",path).env("APPIMAGE_EXTRACT_AND_RUN","1").env("ARCH","x86_64")
-        .env("DEPLOY_GTK_VERSION","3").env("NO_STRIP","1").env("OUTPUT",&image).run()?;
+        .env("NO_STRIP","1").env("OUTPUT",&image).run()?;
     cmd!(sh, "{image} --appimage-extract-and-run --services OBD-II")
         .ignore_stdout()
         .run()?;

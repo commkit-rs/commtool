@@ -88,7 +88,7 @@ pub fn publish(sh: &Shell, dry_run: bool) -> Result<()> {
     println!("{sums}");
 
     let title = format!("Commtool {label}");
-    let notes = format!("Unsigned builds of {revision}. Windows requires the WebView2 runtime.");
+    let notes = format!("Unsigned builds of {revision}.");
     let release = cmd!(
         sh,
         "gh release create {tag} {flags...} --title {title} --notes {notes} {assets...}"
