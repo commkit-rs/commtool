@@ -25,6 +25,13 @@ pub enum Kind {
     Obd,
 }
 impl Kind {
+    pub fn diagnostics(self) -> &'static [Self] {
+        match self {
+            Self::Iso | Self::Cobs => &[Self::Uds, Self::Obd, Self::Kwp],
+            Self::J1939Tp => &[Self::J1939],
+            _ => &[],
+        }
+    }
     pub fn diagnostic(self) -> bool {
         matches!(self, Self::Uds | Self::Kwp | Self::Obd | Self::J1939)
     }
@@ -351,12 +358,8 @@ impl Workspace {
                 }
                 Uds | Kwp | Obd | J1939 => {
                     let parent = self.get(&l.parent)?.kind;
-                    if l.kind == J1939 {
-                        if parent != J1939Tp {
-                            return Err("J1939 diagnostics require J1939-TP".into());
-                        }
-                    } else if !matches!(parent, Iso | Cobs) {
-                        return Err("Diagnostics require an ISO-TP or COBS transport".into());
+                    if !parent.diagnostics().contains(&l.kind) {
+                        return Err("Incompatible diagnostic protocol and transport".into());
                     }
                     if [l.no_response_timeout_ms, l.timeout_ms]
                         .iter()

@@ -4,7 +4,7 @@ use crate::{
     config::{Kind, Layer, bytes, can_id},
     diag::Exchange,
     io::Packet,
-    trace::Trace,
+    trace::{Event, Trace},
 };
 use commkit::{Instant, Transport, TxStatus, TxToken};
 use commkit_link_can::CanId;
@@ -48,11 +48,28 @@ enum Framing {
 }
 
 /// An assembled message. Only a J1939 endpoint needs a parameter group.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Message {
     Bytes(Vec<u8>),
     J1939(commkit_diag_sae_j1939::Message<Vec<u8>>),
 }
 impl Message {
+    pub fn new(data: Vec<u8>, pgn: Option<commkit_diag_sae_j1939::Pgn>) -> Self {
+        match pgn {
+            Some(pgn) => Self::J1939(commkit_diag_sae_j1939::Message { pgn, data }),
+            None => Self::Bytes(data),
+        }
+    }
+    pub fn broadcast_reply_allowed(&self) -> bool {
+        self.pgn() != Some(commkit_diag_sae_j1939::Pgn::ACK)
+    }
+    pub fn display_text(&self) -> String {
+        let data = crate::config::hex(self.data());
+        match self.pgn() {
+            Some(pg) => format!("{} · {data}", crate::j1939::id(pg)),
+            None => data,
+        }
+    }
     pub const EMPTY: Self = Self::Bytes(Vec::new());
     pub fn data(&self) -> &[u8] {
         match self {
@@ -83,6 +100,7 @@ pub struct Channel {
     pub layer: Layer,
     pub diagnostics: Vec<Diagnostic>,
     pub passive: bool,
+    pub server: Option<crate::responder::Server>,
     framing: Framing,
     tx: Option<Message>,
     pub tx_receipt: Option<crate::engine::TxReceipt>,
@@ -121,6 +139,7 @@ impl Channel {
                 })
                 .collect(),
             passive,
+            server: None,
             framing,
             tx: None,
             tx_receipt: None,
@@ -133,13 +152,11 @@ impl Channel {
     pub fn contains(&self, id: &str) -> bool {
         self.layer.id == id || self.diagnostics.iter().any(|d| d.layer.id == id)
     }
-    pub fn same_config(&self, other: &Self) -> bool {
-        self.layer == other.layer
-            && self
-                .diagnostics
-                .iter()
-                .map(|d| &d.layer)
-                .eq(other.diagnostics.iter().map(|d| &d.layer))
+    pub fn same_diagnostics(&self, other: &Self) -> bool {
+        self.diagnostics
+            .iter()
+            .map(|d| &d.layer)
+            .eq(other.diagnostics.iter().map(|d| &d.layer))
     }
     pub fn diagnostic(&mut self, id: &str) -> Result<&mut Diagnostic> {
         self.diagnostics
@@ -171,7 +188,8 @@ impl Channel {
         self.in_flight() || self.deferred.is_some()
     }
     fn can_send(&self) -> bool {
-        self.deferred.is_none()
+        self.server.is_none()
+            && self.deferred.is_none()
             && (!self.in_flight() || self.outstanding.as_ref().is_some_and(|x| x.periodic))
     }
     pub fn request(&self) -> Option<u64> {
@@ -193,6 +211,9 @@ impl Channel {
         }
     }
     pub fn fail_link(&mut self, reason: &str, trace: &mut Trace) {
+        if let Some(server) = &mut self.server {
+            server.failed(trace.now(), reason);
+        }
         self.complete_tx(Err(reason.into()));
         if let Framing::J1939(c) = &mut self.framing {
             c.reset()
@@ -247,7 +268,7 @@ impl Channel {
         let transport = selected == self.layer.id;
         json!({
             "id":self.layer.id,"diag":child["id"],"diagnostics":diagnostics,
-            "busy":self.busy(),"can_send":self.can_send(),
+            "busy":self.busy(),"serving":self.server.is_some(),"can_send":self.can_send(),
             "queued":if transport {self.deferred.is_some()} else {child["queued"]==true},
             "request":if transport {self.request()} else {child["request"].as_u64()},
             "last":child["last"],"remaining_ms":child["remaining_ms"]
@@ -275,18 +296,18 @@ impl Channel {
             self.deferred = Some(PendingSend { message, exchange });
             return Ok(());
         }
-        self.write(message, exchange.is_none())?;
+        self.write(message, exchange.is_none() && self.layer.broadcast)?;
         self.outstanding = exchange;
         Ok(())
     }
-    fn write(&mut self, message: Message, raw: bool) -> Result<()> {
+    fn write(&mut self, message: Message, broadcast: bool) -> Result<()> {
         match (&mut self.framing, &message) {
             (Framing::Iso(c), Message::Bytes(data)) => {
                 c.host.write(data).map_err(|e| format!("ISO-TP: {e:?}"))?
             }
             (Framing::J1939(c), Message::J1939(msg)) => c
                 .host
-                .write_pgn(msg.pgn, &msg.data, 6, raw && self.layer.broadcast)
+                .write_pgn(msg.pgn, &msg.data, 6, broadcast)
                 .map_err(|e| format!("J1939: {e:?}"))?,
             (Framing::Serial(s), Message::Bytes(data)) => s.queued = Some(cobs(data)),
             _ => return Err("Message type does not match transport".into()),
@@ -340,12 +361,18 @@ impl Channel {
         let Some(message) = self.tx.take() else {
             return;
         };
+        let note = if let Some(server) = &mut self.server {
+            server.sent(trace.now(), &message);
+            Event::SERVED_RESPONSE
+        } else {
+            ""
+        };
         let seq = trace.record(
             &self.layer.id,
             "TX",
             &message,
             &self.tx_frames,
-            "",
+            note,
             self.request(),
         );
         // An in-flight tester present can precede a queued transport send.
@@ -358,7 +385,7 @@ impl Channel {
             let note = if ex.as_ref().is_some_and(|e| e.periodic) {
                 "Periodic"
             } else {
-                ""
+                note
             };
             trace.record(
                 &diag.id,
@@ -379,10 +406,18 @@ impl Channel {
         message: &Message,
         frames: &[u64],
         reverse: bool,
+        global: bool,
         dir: &'static str,
         trace: &mut Trace,
     ) {
-        let note = if reverse { "Observed request" } else { "" };
+        if let Some(server) = &mut self.server {
+            server.receive(trace.now(), message, global);
+        }
+        let note = if reverse || self.server.is_some() {
+            Event::OBSERVED_REQUEST
+        } else {
+            ""
+        };
         trace.record(&self.layer.id, dir, message, frames, note, self.request());
         // Match once on the shared transport. Other clients only observe the bytes.
         let result = if reverse {
@@ -431,6 +466,9 @@ impl Channel {
             if self.tx.is_some() && matches!(c.host.tx_status(), TxStatus::Failed(_)) {
                 self.tx = None;
                 self.tx_frames.clear();
+                if let Some(server) = &mut self.server {
+                    server.failed(now, "ISO-TP transmit failed");
+                }
                 if self.outstanding.is_none() {
                     self.complete_tx(Err("ISO-TP transmit failed".into()));
                 }
@@ -452,6 +490,9 @@ impl Channel {
                 self.tx = None;
                 self.tx_frames.clear();
                 let reason = format!("J1939 transmit failed: {err:?}");
+                if let Some(server) = &mut self.server {
+                    server.failed(now, &reason);
+                }
                 self.complete_tx(Err(reason.clone()));
                 trace.error(&self.layer.id, &reason);
                 self.finish("transport_error", &Message::EMPTY, trace);
@@ -469,8 +510,20 @@ impl Channel {
         if self.in_flight() {
             return;
         }
+        if let Some(server) = &mut self.server {
+            if let Some((reply, global)) = server.next(now)
+                && let Err(reason) = self.write(reply, global)
+            {
+                self.server.as_mut().unwrap().failed(now, &reason);
+                trace.error(&self.layer.id, &reason);
+            }
+            return;
+        }
         if let Some(send) = self.deferred.take() {
-            match self.write(send.message, send.exchange.is_none()) {
+            match self.write(
+                send.message,
+                send.exchange.is_none() && self.layer.broadcast,
+            ) {
                 Ok(()) => self.outstanding = send.exchange,
                 Err(reason) => self.fail_deferred(send.exchange, &reason, trace),
             }
@@ -602,6 +655,7 @@ impl Channel {
                                     Message::Bytes(data),
                                     std::mem::take(&mut self.rx_frames),
                                     false,
+                                    false,
                                 ))
                             }
                             Err(_) => {
@@ -660,14 +714,15 @@ impl Channel {
                         Message::Bytes(msg.to_vec()),
                         std::mem::take(frames),
                         reverse,
+                        false,
                     ));
                     decoder.release_received()
                 }
             }
             _ => {}
         }
-        for (message, frames, reverse) in ready {
-            self.receive(&message, &frames, reverse, dir, trace)
+        for (message, frames, reverse, global) in ready {
+            self.receive(&message, &frames, reverse, global, dir, trace)
         }
     }
 }

@@ -15,7 +15,7 @@ crate::diag::services! {
     0x01 => x01_CurrentData, "Current data", [("PIDs", "0C", Bytes)];
     0x02 => x02_FreezeFrame, "Freeze frame", [("PID", "05", Fixed(1)),("Frame", "00", Fixed(1))];
     0x03 => x03_StoredDtcs, "Stored DTCs", [];
-    0x04 => x04_ClearDtcs, "Clear DTCs and readiness", [];
+    0x04 => x04_ClearDtcs, "Clear DTCs and readiness", [] => |_req| x04_ClearDtcsResponse;
     0x06 => x06_OnBoardMonitors, "On-board monitors", [("Monitor ID", "00", Fixed(1))];
     0x07 => x07_PendingDtcs, "Pending DTCs", [];
     0x08 => x08_ControlOperation, "Control operation", [("Test ID", "00", Fixed(1)),("Data", "", OptionalBytes)];

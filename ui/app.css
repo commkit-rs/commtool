@@ -291,6 +291,7 @@
 #ctdesk .layer-tools .menu > div {
   width: 112px;
 }
+#ctdesk .menu.tools button,
 #ctdesk .layer-tools .menu button {
   justify-content: flex-start;
   padding-inline: 6px;

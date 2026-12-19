@@ -79,16 +79,33 @@ impl FieldSpec {
     }
 }
 
+#[cfg(feature = "desktop")]
+type PositiveTemplate = fn(&[u8]) -> Option<Vec<u8>>;
+
 pub(crate) struct ServiceSpec {
+    #[cfg(feature = "desktop")]
+    pub positive: Option<PositiveTemplate>,
     pub sid: u8,
     pub name: &'static str,
     pub fields: &'static [FieldSpec],
 }
 
 macro_rules! services {
-    ($($sid:literal => $ty:ty, $name:literal, [$(($label:literal,$default:literal,$rule:expr)),*]);+ $(;)?) => {
+    (@positive $ty:ty) => { None };
+    (@positive $ty:ty, $req:ident, $positive:expr) => {
+        Some(|bytes| {
+            let $req=<$ty>::request_from(bytes).ok()?;
+            let mut out=[0;64];
+            let n=<$ty>::response_to(&$positive,&mut out).ok()?;
+            Some(out[..n].to_vec())
+        })
+    };
+    ($($sid:literal => $ty:ty, $name:literal, [$(($label:literal,$default:literal,$rule:expr)),*] $(=> |$req:ident| $positive:expr)?);+ $(;)?) => {
         pub(crate) const SERVICES: &[$crate::diag::ServiceSpec] = &[
-            $($crate::diag::ServiceSpec {sid:$sid, name:$name, fields:&[
+            $($crate::diag::ServiceSpec {sid:$sid, name:$name,
+                #[cfg(feature="desktop")]
+                positive:$crate::diag::services!(@positive $ty $(,$req,$positive)?),
+                fields:&[
                 $($crate::diag::FieldSpec{name:$label,default:$default,rule:$rule}),*
             ]}),+
         ];
@@ -119,6 +136,11 @@ fn specs(kind: Kind) -> &'static [ServiceSpec] {
         Kind::Obd => obd::SERVICES,
         _ => unreachable!("expected diagnostic layer"),
     }
+}
+
+#[cfg(feature = "desktop")]
+pub fn has_default_positive(kind: Kind) -> bool {
+    kind != Kind::J1939 && specs(kind).iter().any(|service| service.positive.is_some())
 }
 
 pub fn editor_catalog(kind: Kind) -> Value {
@@ -280,7 +302,13 @@ pub struct Exchange {
 }
 impl Exchange {
     pub fn new(layer: &Layer, id: u64, data: Vec<u8>, typed: bool, periodic: bool) -> Result<Self> {
-        let kind = layer.kind;
+        let mut exchange = Self::parse(layer.kind, data, typed)?;
+        exchange.layer.clone_from(&layer.id);
+        exchange.id = id;
+        exchange.periodic = periodic;
+        Ok(exchange)
+    }
+    fn parse(kind: Kind, data: Vec<u8>, typed: bool) -> Result<Self> {
         if data.is_empty() {
             return Err("Empty diagnostic request".into());
         }
@@ -298,18 +326,51 @@ impl Exchange {
             validation.unwrap_or(false)
         };
         Ok(Self {
-            layer: layer.id.clone(),
+            layer: String::new(),
             kind,
-            id,
+            id: 0,
             data,
             typed,
-            periodic,
+            periodic: false,
             suppressed,
             requested,
             pending: false,
             deadline: 0,
             limit: 0,
         })
+    }
+    #[cfg(feature = "desktop")]
+    pub fn observed(kind: Kind, message: &Message, typed: bool) -> Result<Self> {
+        if kind == Kind::J1939 && message.pgn() != Some(commkit_diag_sae_j1939::Pgn::REQUEST) {
+            return Err("Expected a Request PG".into());
+        }
+        Self::parse(kind, message.data().to_vec(), typed)
+    }
+    #[cfg(feature = "desktop")]
+    pub fn recognize(kind: Kind, message: &Message) -> Result<(Self, String)> {
+        let exchange = Self::observed(kind, message, true)?;
+        let name = if let Some(pg) = exchange.requested {
+            j1939::descriptor(&j1939::id(pg))?.name.to_owned()
+        } else {
+            specs(kind)
+                .iter()
+                .find(|s| s.sid == exchange.data[0])
+                .map_or("Legacy oxygen test", |s| s.name)
+                .to_owned()
+        };
+        Ok((exchange, name))
+    }
+    #[cfg(feature = "desktop")]
+    pub fn default_positive(&self) -> Option<Message> {
+        if self.suppressed || self.requested.is_some() {
+            return None;
+        }
+        let generate = specs(self.kind)
+            .iter()
+            .find(|s| s.sid == self.data[0])?
+            .positive?;
+        let reply = Message::Bytes(generate(&self.data)?);
+        (self.classify(&reply, None) == Some("positive")).then_some(reply)
     }
     pub fn transmitted(&mut self, at: u64, cfg: &Layer) {
         self.limit = at + u64::from(cfg.timeout_ms) * 1000;
@@ -340,6 +401,15 @@ impl Exchange {
         if self.deadline == 0 {
             return None;
         }
+        let status = self.classify(message, local);
+        if status == Some("pending") {
+            self.deadline = self.limit;
+            self.pending = true;
+        }
+        status
+    }
+    // Identical matching for a live client and a captured request/reply pair.
+    pub fn classify(&self, message: &Message, local: Option<u8>) -> Option<&'static str> {
         if let Some(pg) = self.requested {
             use commkit_diag_sae_j1939::diagnostic::{Ack, response};
             let Message::J1939(msg) = message else {
@@ -380,8 +450,6 @@ impl Exchange {
                 negative.nrc.raw()
             };
             if code == 0x78 {
-                self.deadline = self.limit;
-                self.pending = true;
                 return Some("pending");
             }
             return Some("negative");

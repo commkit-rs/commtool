@@ -22,7 +22,14 @@ struct Flight {
     submitted: bool,
     early: Vec<(Packet, u64)>,
 }
+struct Standby {
+    index: usize,
+    layer: Layer,
+    filters: Option<Bank>,
+}
+
 pub struct Bus {
+    standby: Option<Standby>,
     pub cfg: Layer,
     pub channels: Vec<Channel>,
     pub terminal: Option<crate::terminal::Terminal>,
@@ -51,6 +58,7 @@ impl Bus {
             .then(|| Bank::new(cfg, ws))
             .transpose()?;
         Ok(Self {
+            standby: None,
             cfg: cfg.clone(),
             filters,
             monitor: None,
@@ -69,6 +77,99 @@ impl Bus {
             error_passive: false,
         })
     }
+    pub fn serving(&self) -> bool {
+        self.standby.is_some()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn serve(
+        &mut self,
+        ws: &Workspace,
+        id: &str,
+        handler: Box<dyn crate::responder::Responder>,
+    ) -> Result<()> {
+        if !self.online() || self.recovering() {
+            return Err("Connect the interface first".into());
+        }
+        ws.active(id)?;
+        let index = self
+            .channels
+            .iter()
+            .position(|c| c.layer.id == id)
+            .ok_or("Select a transport")?;
+        let client = &self.channels[index];
+        if self.serving()
+            || client.busy()
+            || self.flight.as_ref().is_some_and(|t| t.owner == Some(index))
+            || client.diagnostics.iter().any(|d| d.timer.is_some())
+        {
+            return Err(
+                "Finish any requests and stop periodic sends on this transport first".into(),
+            );
+        }
+        // Use the normal workspace checks for collisions with other active receivers.
+        let mut reversed = ws.clone();
+        let target = reversed.nodes.iter_mut().find(|n| n.id == id).unwrap();
+        *target = target.inverse()?;
+        reversed.validate()?;
+        let mut channel = Channel::new(&self.cfg, reversed.get(id)?.clone(), vec![])?;
+        channel.server = Some(crate::responder::Server::new(handler));
+        let filters = if self.filters.is_some() {
+            let bank = Bank::new(&self.cfg, &reversed)?;
+            if !self.monitoring() {
+                bank.install(self.port.as_mut().unwrap(), false)?;
+            }
+            self.filters.replace(bank)
+        } else {
+            None
+        };
+        channel.diagnostics = std::mem::take(&mut self.channels[index].diagnostics);
+        let original = std::mem::replace(&mut self.channels[index], channel);
+        self.standby = Some(Standby {
+            index,
+            layer: original.layer,
+            filters,
+        });
+        Ok(())
+    }
+
+    fn restore_client(&mut self) {
+        let Some(saved) = self.standby.take() else {
+            return;
+        };
+        let channel = &mut self.channels[saved.index];
+        let mut client = Channel::new(&self.cfg, saved.layer, vec![]).expect("validated channel");
+        client.diagnostics = std::mem::take(&mut channel.diagnostics);
+        *channel = client;
+        self.filters = saved.filters;
+        // A submitted frame still needs a link confirmation, never deliver it to the new client.
+        if let Some(t) = &mut self.flight
+            && t.owner == Some(saved.index)
+        {
+            if t.submitted {
+                t.owner = None;
+                t.early.clear();
+            } else {
+                self.flight = None;
+            }
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn stop_serving(&mut self) -> Result<()> {
+        if !self.serving() {
+            return Ok(());
+        }
+        self.restore_client();
+        if !self.monitoring()
+            && let (Some(bank), Some(port)) = (&self.filters, &mut self.port)
+            && let Err(e) = bank.install(port, false)
+        {
+            self.disconnect(Some(e.clone()));
+            return Err(e);
+        }
+        Ok(())
+    }
     pub fn online(&self) -> bool {
         self.port.is_some()
     }
@@ -76,7 +177,10 @@ impl Bus {
         self.retry_at.is_some()
     }
     pub fn busy(&self) -> bool {
-        self.flight.is_some() || !self.raw.is_empty() || self.channels.iter().any(Channel::busy)
+        self.serving()
+            || self.flight.is_some()
+            || !self.raw.is_empty()
+            || self.channels.iter().any(Channel::busy)
     }
     pub fn same_device(&self, other: &Self) -> bool {
         let (a, b) = (&self.cfg, &other.cfg);
@@ -94,7 +198,15 @@ impl Bus {
                 .channels
                 .iter()
                 .zip(&other.channels)
-                .all(|(a, b)| a.same_config(b))
+                .enumerate()
+                .all(|(i, (a, b))| {
+                    let configured = self
+                        .standby
+                        .as_ref()
+                        .filter(|s| s.index == i)
+                        .map_or(&a.layer, |s| &s.layer);
+                    *configured == b.layer && a.same_diagnostics(b)
+                })
     }
     pub fn reuse(&mut self, old: &mut Self) -> Result<()> {
         if self.cfg.kind == Kind::Can
@@ -185,6 +297,9 @@ impl Bus {
     }
     // Replace only the raw subscription. Commit before publishing any state.
     pub fn configure_filters(&mut self, root: &Layer, ws: &Workspace) -> Result<()> {
+        if self.serving() {
+            return Err("Stop the responder before changing filters".into());
+        }
         let bank = Bank::new(root, ws)?;
         if !self.monitoring()
             && !self.recovering()
@@ -197,6 +312,7 @@ impl Bus {
         Ok(())
     }
     pub fn disconnect(&mut self, reason: Option<String>) {
+        self.restore_client();
         if let Some(term) = &mut self.terminal {
             term.reset_stream();
         }
@@ -314,6 +430,7 @@ impl Bus {
             link.abort_tracked();
         }
         self.flight = None;
+        self.restore_client();
         self.raw.clear();
         for c in &mut self.channels {
             for d in &mut c.diagnostics {

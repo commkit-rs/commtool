@@ -3,22 +3,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use resvg::{tiny_skia, usvg};
     use std::{env, fs, path::PathBuf};
 
-    let tree = usvg::Tree::from_str(
+    let logo = usvg::Tree::from_str(
         include_str!("resources/icon.svg"),
         &usvg::Options::default(),
     )?;
+    // Native window icons have no CSS foreground. Use the blue from the app logo.
+    let catfish = usvg::Tree::from_str(
+        &include_str!("resources/catfish.svg").replace("currentColor", "#648BB8"),
+        &usvg::Options::default(),
+    )?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
-    let logo = |width, height| {
+    let rasterize = |tree: &usvg::Tree, width, height| {
         let mut pixmap = tiny_skia::Pixmap::new(width, height).unwrap();
         let scale = width as f32 / tree.size().width();
         let top = (height as f32 - scale * tree.size().height()) / 2.0;
         let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(0.0, top);
-        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        resvg::render(tree, transform, &mut pixmap.as_mut());
         pixmap
     };
-    let render = |size| -> Vec<u8> {
+    let render = |tree: &usvg::Tree, size| -> Vec<u8> {
         // Both ICO and Tao expect straight alpha.
-        logo(size, size)
+        rasterize(tree, size, size)
             .pixels()
             .iter()
             .flat_map(|pixel| {
@@ -29,26 +34,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let target = env::var("CARGO_CFG_TARGET_OS")?;
     if target == "linux" {
-        fs::write(out.join("commkit.rgba"), render(64))?;
+        fs::write(out.join("commkit.rgba"), render(&logo, 64))?;
+        fs::write(out.join("catfish.rgba"), render(&catfish, 64))?;
     }
     #[cfg(windows)]
     if target == "windows" {
         use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
-        let mut icons = IconDir::new(ResourceType::Icon);
-        for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
-            icons.add_entry(IconDirEntry::encode(&IconImage::from_rgba_data(
-                size,
-                size,
-                render(size),
-            ))?);
+        for (name, tree) in [("commkit", &logo), ("catfish", &catfish)] {
+            let mut icons = IconDir::new(ResourceType::Icon);
+            for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
+                icons.add_entry(IconDirEntry::encode(&IconImage::from_rgba_data(
+                    size,
+                    size,
+                    render(tree, size),
+                ))?);
+            }
+            icons.write(fs::File::create(out.join(format!("{name}.ico")))?)?;
         }
-        let path = out.join("commkit.ico");
-        icons.write(fs::File::create(&path)?)?;
-        logo(192, 192).save_png(out.join("wizard-small.png"))?;
+        rasterize(&logo, 192, 192).save_png(out.join("wizard-small.png"))?;
         // Inno Setup's welcome and finish pages use a 164:314 image panel.
-        logo(328, 628).save_png(out.join("wizard.png"))?;
+        rasterize(&logo, 328, 628).save_png(out.join("wizard.png"))?;
         winresource::WindowsResource::new()
-            .set_icon(&path.to_string_lossy())
+            .set_icon(&out.join("commkit.ico").to_string_lossy())
+            .set_icon_with_id(&out.join("catfish.ico").to_string_lossy(), "2")
             .compile()?;
     }
     Ok(())

@@ -738,6 +738,9 @@ function negativeResponse(data, source) {
   if (code.length !== 2) return null;
   return { sid, reason: code + ' · ' + (names[parseInt(code, 16)] || 'Unknown') };
 }
+function isDiagnosticRequest(x) {
+  return (x.dir === 'TX' && x.note !== 'Served response') || x.note === 'Observed request';
+}
 function diagnosticName(x, source = selected()) {
   if (isJ1939(source)) return x.decoded?.name || x.decoded?.warning || '';
   const sid = x.data.slice(0, 2);
@@ -747,7 +750,7 @@ function diagnosticName(x, source = selected()) {
   }
   if (source.type === 'OBD-II')
     return x.decoded?.parameters?.map((p) => p.name).join(' · ') || x.decoded?.name || 'Unknown';
-  const request = x.dir === 'TX' || x.note === 'Observed request' ? sid : byte(parseInt(sid, 16) - 64);
+  const request = isDiagnosticRequest(x) ? sid : byte(parseInt(sid, 16) - 64);
   return find(request, source)?.name || 'Unknown';
 }
 function diagnosticDetails(e, source) {
@@ -1273,11 +1276,12 @@ function updateTimer() {
   const send = q('send').querySelector('[data-do=send]');
   if (send) send.disabled = !active(n) || ch?.can_send === false;
   const start = q('send').querySelector('[data-do=start]');
-  if (start) start.disabled = !active(n);
+  if (start) start.disabled = !active(n) || !!ch?.serving;
   el('connection').classList.toggle('err', !!link?.error);
   el('connection').textContent = n.sources
     ? ''
     : imported(n) ? 'Imported · Passive'
+    : ch?.serving ? 'Serving requests'
     : link?.recovering
       ? 'Recovering · ' + link.error
       : link?.error ||
@@ -1425,7 +1429,7 @@ async function duplicate(row) {
     d.sid = find(requested) ? requested : 'raw';
   } else if (isDiagnostic(n)) {
     const sid = e.data.slice(0, 2);
-    const values = e.dir === 'TX' && find(sid)
+    const values = isDiagnosticRequest(e) && find(sid)
       ? await rpc('request_fields', { protocol: n.type, data: e.data })
       : null;
     if (selection !== e.id || d !== draft()) return;
@@ -2127,6 +2131,9 @@ async function action(a, b, e) {
     }
     case 'config':
       config();
+      break;
+    case 'catfish':
+      await rpc('tool_open', { tool: 'catfish', layer: selection });
       break;
     case 'monitor':
       await rpc('monitor_open', { layer: n.id, revision });

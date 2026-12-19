@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>ECU Catfish</title>
+<style>/*STYLE*/
+/*TOOL_STYLE*/</style>
+</head>
+<body>
+<div id="ctdesk">
+  <header class="flex">
+    <span id="logo">/*CATFISH_ICON*/</span>
+    <label for="target">Transport</label>
+    <select class="grow" id="target"></select>
+    <span class="mono" id="route"></span>
+    <span id="state" role="status"></span>
+    <button id="run" class="accent" disabled>Start</button>
+  </header>
+  <nav class="flex">
+    <button class="plain" data-page="rules" id="rulesTab">Rules</button>
+    <button class="plain" data-page="activity">Activity</button>
+    <span class="sep"></span>
+    <button id="load" class="plain" data-edit>Open profile</button>
+    <button id="save" class="plain">Save profile</button>
+    <input type="search" id="search" class="right" placeholder="Filter rules" aria-label="Filter rows">
+  </nav>
+  <main id="rules">
+    <div class="flex strip" id="import">
+      <label for="source">Import</label>
+      <select id="source" data-edit><option value="local">Local capture</option><option value="browse">Open .ctlog…</option></select>
+      <select id="stream" class="grow" aria-label="Source layer" data-edit></select>
+      <button id="merge" disabled>Import rules</button>
+    </div>
+    <div class="flex strip">
+      <label for="fallback">No match</label>
+      <select id="fallback" data-edit>
+        <option value="silent">No response</option>
+        <option value="error">Generate error</option>
+        <option value="positive">Default positive</option>
+      </select>
+      <select id="protocol" aria-label="Fallback protocol" data-edit></select>
+      <button id="add" class="right" data-edit>+ Add rule</button>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th class="short">On</th><th>Match</th><th>Request</th><th>Response</th><th class="num">Delay</th><th class="short">Hits</th><th class="short"></th></tr></thead>
+        <tbody id="entries"></tbody>
+      </table>
+      <p id="empty"></p>
+    </div>
+    <div class="flex strip" id="pager" hidden>
+      <small id="total"></small>
+      <button class="right" id="prev">Previous</button><button id="next">Next</button>
+    </div>
+    <section id="editor" hidden>
+      <div class="flex">
+        <b id="heading"></b>
+        <select id="type" aria-label="Rule type"></select>
+        <label for="delay">Delay (ms)</label><input id="delay" type="number" min="0" max="4294967295" value="0">
+        <button id="remove" class="right plain">Delete</button>
+        <button id="cancel">Cancel</button><button id="apply" class="accent">Apply</button>
+      </div>
+      <div class="pair">
+        <label>Request <span class="metadata"></span><textarea id="request" spellcheck="false" placeholder="Hex bytes"></textarea></label>
+        <label>Response <span class="metadata"></span><textarea id="response" spellcheck="false" placeholder="Hex bytes"></textarea></label>
+      </div>
+    </section>
+  </main>
+  <main id="activity" hidden>
+    <div class="flex strip"><small id="summary"></small>
+      <label class="right flex"><input type="checkbox" id="follow" checked>Follow</label>
+      <button id="clear">Clear view</button>
+    </div>
+    <div class="scroll" id="feed">
+      <table><thead><tr><th class="time">Elapsed (ms)</th><th class="short">Dir</th><th class="decision">Result</th><th>Message</th></tr></thead><tbody id="events"></tbody></table>
+    </div>
+  </main>
+  <footer role="status" id="message"></footer>
+</div>
+<script>const initialLayer=/*SELECTION*/;
+/*SCRIPT*/</script>
+</body></html>

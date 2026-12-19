@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, feature = "desktop"), windows_subsystem = "windows")]
 
 mod bus;
+#[cfg(feature = "desktop")]
+mod catfish;
 mod channel;
 mod config;
 mod diag;
@@ -8,6 +10,9 @@ mod engine;
 mod filters;
 mod io;
 mod kwp;
+#[cfg(feature = "desktop")]
+mod protocol;
+mod responder;
 mod terminal;
 mod trace;
 mod uds;

@@ -9,6 +9,7 @@ use tao::{
 };
 use wry::WebViewBuilder;
 
+mod catfish;
 mod update;
 mod view;
 
@@ -35,6 +36,7 @@ fn html() -> String {
         "icon"
     );
     let page = include_str!("../ui/index.html")
+        .replace("/*CATFISH_ICON*/", catfish::ICON)
         .replace("/*STYLE*/", include_str!("../ui/app.css"))
         .replace("/*VIEW_STYLE*/", include_str!("../ui/view.css"))
         .replace("/*VIEW_SCRIPT*/", include_str!("../ui/view.js"))
@@ -141,7 +143,7 @@ fn dispatch(client: &Client, method: &str, args: Value) -> Result<Value> {
     {
         return Err(format!("Use the .{ext} extension"));
     }
-    let (mut ws, capture) = client.snapshot(revision)?;
+    let (mut ws, capture) = client.snapshot(Some(revision))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     match method {
         "save_log" => {
@@ -189,7 +191,14 @@ struct Popup {
 
 type Sender = mpsc::Sender<(WindowId, String)>;
 
-fn window_builder() -> Result<WindowBuilder> {
+// Values match the Windows icon groups registered in build.rs.
+#[derive(Clone, Copy)]
+enum WindowIcon {
+    Commtool = 1,
+    Catfish = 2,
+}
+
+fn window_builder(_icon: WindowIcon) -> Result<WindowBuilder> {
     let builder = WindowBuilder::new();
     #[cfg(windows)]
     let builder = {
@@ -199,7 +208,8 @@ fn window_builder() -> Result<WindowBuilder> {
             window::Icon,
         };
         let icon = |size| {
-            Icon::from_resource(1, Some(PhysicalSize::new(size, size))).map_err(|e| e.to_string())
+            Icon::from_resource(_icon as u16, Some(PhysicalSize::new(size, size)))
+                .map_err(|e| e.to_string())
         };
         builder
             .with_window_icon(Some(icon(32)?))
@@ -207,7 +217,10 @@ fn window_builder() -> Result<WindowBuilder> {
     };
     #[cfg(target_os = "linux")]
     let builder = {
-        let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/commkit.rgba"));
+        let rgba = match _icon {
+            WindowIcon::Commtool => include_bytes!(concat!(env!("OUT_DIR"), "/commkit.rgba")),
+            WindowIcon::Catfish => include_bytes!(concat!(env!("OUT_DIR"), "/catfish.rgba")),
+        };
         let icon =
             tao::window::Icon::from_rgba(rgba.to_vec(), 64, 64).map_err(|e| e.to_string())?;
         builder.with_window_icon(Some(icon))
@@ -298,7 +311,7 @@ fn open_monitor(
     }
     let name = client.call("monitor_open", args)?;
     let create = || -> Result<Popup> {
-        let window = window_builder()?
+        let window = window_builder(WindowIcon::Commtool)?
             .with_title(format!("CAN Monitor · {}", name.as_str().unwrap_or(&layer)))
             .with_inner_size(LogicalSize::new(1040., 560.))
             .with_min_inner_size(LogicalSize::new(640., 350.))
@@ -318,6 +331,97 @@ fn open_monitor(
     Ok(())
 }
 
+trait Tool: Send {
+    fn call(&mut self, client: &Client, method: &str, args: &Value) -> Result<Value>;
+    fn stop(&mut self, client: &Client) -> Result<()>;
+}
+
+// Serialize start, stop and shutdown even if the webview retains an IPC callback.
+struct ToolWindow {
+    tx: Sender,
+    view: wry::WebView,
+    window: Window,
+    tool: String,
+}
+impl Drop for ToolWindow {
+    fn drop(&mut self) {
+        let _ = self.tx.send((self.window.id(), String::new()));
+    }
+}
+
+fn open_tool(
+    target: &tao::event_loop::EventLoopWindowTarget<UiEvent>,
+    client: &Client,
+    proxy: tao::event_loop::EventLoopProxy<UiEvent>,
+    tools: &mut std::collections::HashMap<WindowId, ToolWindow>,
+    args: &Value,
+) -> Result<()> {
+    let tool = crate::engine::string(args, "tool")?;
+    if let Some(open) = tools.values().find(|p| p.tool == tool) {
+        open.window.set_minimized(false);
+        open.window.set_focus();
+        return Ok(());
+    }
+    let (title, icon, document, session): (_, _, _, Box<dyn Tool>) = match tool {
+        "catfish" => (
+            "ECU Catfish",
+            WindowIcon::Catfish,
+            catfish::document(),
+            Box::<catfish::Session>::default(),
+        ),
+        _ => return Err("Unknown tool".into()),
+    };
+    let window = window_builder(icon)?
+        .with_title(format!("{title} · Commtool"))
+        .with_inner_size(LogicalSize::new(1070., 690.))
+        .with_min_inner_size(LogicalSize::new(800., 500.))
+        .build(target)
+        .map_err(|e| e.to_string())?;
+    let document = document.replace(
+        "/*SELECTION*/",
+        &args["layer"].to_string().replace('<', "\\u003c"),
+    );
+    let (tx, rx) = mpsc::channel();
+    let view = webview(&window, document, tx.clone())?;
+    let client = client.clone();
+    thread::spawn(move || {
+        let mut session = std::mem::DropGuard::new(session, |mut s| {
+            if let Err(e) = s.stop(&client) {
+                eprintln!("{title}: {e}")
+            }
+        });
+        for (id, raw) in rx {
+            if raw.is_empty() {
+                break;
+            }
+            let Ok(request) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let result = match session.call(
+                &client,
+                request["method"].as_str().unwrap_or_default(),
+                &request["args"],
+            ) {
+                Ok(value) => json!({"id":request["id"],"value":value}),
+                Err(error) => json!({"id":request["id"],"error":error}),
+            };
+            if proxy.send_event(UiEvent::Reply(id, result)).is_err() {
+                break;
+            }
+        }
+    });
+    tools.insert(
+        window.id(),
+        ToolWindow {
+            tx,
+            view,
+            window,
+            tool: tool.to_string(),
+        },
+    );
+    Ok(())
+}
+
 pub fn run(client: Client, listen: Option<String>) -> Result<()> {
     use crate::ipc::Server;
     let server = listen
@@ -326,13 +430,14 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
     let ipc = std::sync::Arc::new(std::sync::Mutex::new(server));
     use tao::platform::run_return::EventLoopExtRunReturn;
     let mut event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
-    let window = window_builder()?
+    let window = window_builder(WindowIcon::Commtool)?
         .with_title("Commtool")
         .with_inner_size(LogicalSize::new(1180., 770.))
         .with_min_inner_size(LogicalSize::new(800., 620.))
         .build(&event_loop)
         .map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
+    let tool_proxy = proxy.clone();
     let (tx, rx) = mpsc::channel::<(WindowId, String)>();
     let worker = client.clone();
     let sessions = ipc.clone();
@@ -356,7 +461,7 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
                 let _ = proxy.send_event(UiEvent::Reply(window_id, result));
                 continue;
             }
-            if method == "monitor_open" {
+            if matches!(method, "monitor_open" | "tool_open") {
                 let _ = proxy.send_event(UiEvent::Open(value));
                 continue;
             }
@@ -405,6 +510,7 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
     });
     let document = html();
     let view = webview(&window, document, tx.clone())?;
+    let mut tools = std::collections::HashMap::<WindowId, ToolWindow>::new();
     let mut monitors = std::collections::HashMap::<WindowId, Popup>::new();
     event_loop.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
@@ -417,7 +523,9 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
             | Event::UserEvent(UiEvent::Dismiss(window_id)) => {
                 if window_id == window.id() {
                     *flow = ControlFlow::Exit;
-                } else if let Some(popup) = monitors.get(&window_id) {
+                } else if tools.remove(&window_id).is_none()
+                    && let Some(popup) = monitors.get(&window_id)
+                {
                     match client.call("monitor_close", json!({"layer":popup.layer})) {
                         Ok(_) => {
                             monitors.remove(&window_id);
@@ -432,13 +540,18 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
             }
             Event::UserEvent(UiEvent::Open(request)) => {
                 let id = &request["id"];
-                let result = match open_monitor(
-                    target,
-                    &client,
-                    &tx,
-                    &mut monitors,
-                    request["args"].clone(),
-                ) {
+                let opened = if request["method"] == "tool_open" {
+                    open_tool(
+                        target,
+                        &client,
+                        tool_proxy.clone(),
+                        &mut tools,
+                        &request["args"],
+                    )
+                } else {
+                    open_monitor(target, &client, &tx, &mut monitors, request["args"].clone())
+                };
+                let result = match opened {
                     Ok(()) => json!({"id":id,"value":true}),
                     Err(e) => json!({"id":id,"error":e}),
                 };
@@ -447,6 +560,8 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
             Event::UserEvent(UiEvent::Reply(window_id, result)) => {
                 let target = if window_id == window.id() {
                     &view
+                } else if let Some(tool) = tools.get(&window_id) {
+                    &tool.view
                 } else if let Some(popup) = monitors.get(&window_id) {
                     &popup.view
                 } else {

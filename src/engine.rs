@@ -17,6 +17,8 @@ use std::{
 
 mod history;
 mod layers;
+#[cfg(feature = "desktop")]
+mod responder;
 pub type TxReceipt = mpsc::Sender<Result<u64>>;
 
 pub struct Engine {
@@ -44,6 +46,9 @@ impl Engine {
         }
     }
     pub fn configure(&mut self, mut ws: Workspace, replace: bool) -> Result<()> {
+        if replace && self.buses.iter().any(Bus::serving) {
+            return Err("Stop the responder before reconfiguring the workspace".into());
+        }
         ws.validate()?;
         for layer in &mut ws.nodes {
             if layer.kind == Kind::Terminal {
@@ -260,10 +265,7 @@ impl Engine {
                 None
             };
             let channel = self.channel(id)?;
-            let message = match pgn {
-                Some(pgn) => Message::J1939(commkit_diag_sae_j1939::Message { pgn, data }),
-                None => Message::Bytes(data),
-            };
+            let message = Message::new(data, pgn);
             channel.start(message, exchange)?;
             if !kind.diagnostic() {
                 channel.tx_receipt = receipt;
@@ -475,6 +477,9 @@ impl Engine {
                     }
                 }
                 let deadline = self.trace.now() + u64::from(l.interval) * 1000;
+                if enabled && self.channel(id)?.server.is_some() {
+                    return Err("Endpoint is serving requests".into());
+                }
                 self.channel(id)?.diagnostic(id)?.timer = enabled.then_some(deadline);
                 Ok(self.state(None))
             }
@@ -717,9 +722,9 @@ impl Client {
         })
     }
     #[cfg(feature = "desktop")]
-    pub fn snapshot(&self, revision: u64) -> Result<(Workspace, crate::trace::Capture)> {
+    pub fn snapshot(&self, revision: Option<u64>) -> Result<(Workspace, crate::trace::Capture)> {
         self.execute(move |e| {
-            if e.revision != revision {
+            if revision.is_some_and(|r| r != e.revision) {
                 return Err("Workspace changed, retry Save".into());
             }
             Ok((e.ws.clone(), e.trace.capture.clone()))

@@ -70,6 +70,14 @@ pub struct Event {
     pub rtr: bool,
 }
 impl Event {
+    pub const OBSERVED_REQUEST: &'static str = "Observed request";
+    pub const SERVED_RESPONSE: &'static str = "Served response";
+
+    #[cfg(feature = "desktop")]
+    pub fn is_request(&self) -> bool {
+        self.note == Self::OBSERVED_REQUEST
+            || (self.dir == "TX" && self.note != Self::SERVED_RESPONSE)
+    }
     fn cost(&self) -> usize {
         size_of::<Self>()
             + self.id.len()

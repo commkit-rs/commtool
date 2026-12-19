@@ -227,7 +227,7 @@ impl Route {
         f: CanFrame,
         at: Instant,
         seq: u64,
-        ready: &mut Vec<(Message, Vec<u64>, bool)>,
+        ready: &mut Vec<(Message, Vec<u64>, bool, bool)>,
     ) -> Result<()> {
         let reverse = !self.host.accepts(&f);
         let endpoint = if reverse {
@@ -260,7 +260,12 @@ impl Route {
                 vec![]
             };
             ids.push(seq);
-            ready.push((Message::J1939(msg.map(<[u8]>::to_vec)), ids, reverse));
+            ready.push((
+                Message::J1939(msg.map(<[u8]>::to_vec)),
+                ids,
+                reverse,
+                endpoint.received_destination() == Some(commkit_diag_sae_j1939::GLOBAL),
+            ));
             endpoint.release_received();
         }
         Ok(())
