@@ -3,6 +3,15 @@ mod completion;
 use layout::{fill, fixed, grid};
 use std::collections::BTreeSet;
 
+fn toggle_button(label: &str, selected: bool, c: Palette) -> Button<'_> {
+    if selected {
+        Button::new(RichText::new(label).color(c.blue))
+            .fill(c.sel)
+            .stroke(Stroke::new(1_f32, c.blue))
+    } else {
+        Button::new(label)
+    }
+}
 fn fields(kinds: &[Kind], mixed: bool) -> Vec<&'static str> {
     use Kind::*;
     let mut f = vec![];
@@ -21,7 +30,7 @@ fn fields(kinds: &[Kind], mixed: bool) -> Vec<&'static str> {
     if mixed {
         f.push("layer")
     }
-    f.extend(["dir", "len", "time", "seq", "data", "data[0]"]);
+    f.extend(["dir", "len", "data", "time", "seq", "data[0]"]);
     f
 }
 fn normalize(key: &str, s: &str) -> Result<String> {
@@ -377,8 +386,8 @@ impl Filter {
                 i.modifiers.alt && i.key_pressed(Key::B),
             )
         });
-        let find =
-            find || (!ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Slash)));
+        let find = (find && !toggle)
+            || (!ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Slash)));
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if let Some(q) = self.quick.take() {
                 self.query = q.original;
@@ -394,21 +403,22 @@ impl Filter {
             self.bypass = !self.bypass;
         }
         let mut edited = false;
-        let help = format!(
-            "{}\nComma lists · ! exclude · space AND · | OR · ( ) group\n{}:01,02  !dir:TX  len:1..8  data[0]>=10  data:\"AA ?? FF\"",
-            self.keys.join(", "),
-            self.keys[0]
-        );
         let small = layout::compact(ui);
-        let button = |width| fixed(if small { width - 8. } else { width });
-        let input = Frame::new()
-            .inner_margin(Margin::symmetric(9, 5))
+        let button = |width| fixed(if small { width - 4. } else { width });
+        let bar = Frame::new()
+            .inner_margin(Margin {
+                left: 9,
+                right: 9,
+                top: 5,
+                bottom: 6,
+            })
             .fill(c.panel)
             .show(ui, |ui| {
+                ui.spacing_mut().button_padding.x = if small { 6. } else { 8. };
                 grid(
                     ui,
                     "filter-bar",
-                    vec![fill(), button(94.), button(80.), button(72.), fixed(28.)],
+                    vec![fill(), button(82.), button(66.), button(52.), fixed(24.)],
                     1,
                     30.,
                     5.,
@@ -423,25 +433,46 @@ impl Filter {
                                 c.line
                             };
                             ui.painter().rect(
-                                bounds.shrink(0.5),
+                                bounds,
                                 4.,
                                 c.paper,
                                 Stroke::new(1_f32, outline),
                                 StrokeKind::Inside,
                             );
-                            let label = if small { 0. } else { 78. };
-                            if !small {
-                                row_text(
-                                    ui,
-                                    bounds.shrink2(vec2(3., 0.)),
-                                    "Filter view",
-                                    c.blue,
-                                    false,
+                            if outline == c.blue {
+                                ui.painter().rect_stroke(
+                                    bounds,
+                                    4.,
+                                    Stroke::new(1_f32, c.blue),
+                                    StrokeKind::Outside,
                                 );
                             }
-                            let mut editor = bounds.shrink2(vec2(6., 1.));
-                            editor.min.x += label;
-                            editor.max.x = (editor.max.x - 22.).max(editor.min.x + 1.);
+                            if !small {
+                                ui.painter().text(
+                                    bounds.left_center() + vec2(9., 0.),
+                                    Align2::LEFT_CENTER,
+                                    "Filter view",
+                                    semibold(12.),
+                                    c.blue,
+                                );
+                            }
+                            let mut editor = bounds.shrink2(vec2(8., 1.));
+                            editor.min.x += if small { 5. } else { 65. };
+                            if self.query.is_empty() {
+                                ui.painter()
+                                    .with_clip_rect(editor.intersect(ui.clip_rect()))
+                                    .text(
+                                        editor.left_center(),
+                                        Align2::LEFT_CENTER,
+                                        format!("Ctrl+F · {}, data…", self.keys[..3].join(", ")),
+                                        FontId::monospace(13.),
+                                        c.muted.gamma_multiply(0.62),
+                                    );
+                            } else {
+                                editor.max.x -= 22.;
+                            }
+                            // Taffy's initial measurement can give a flexible track zero space.
+                            editor.max = editor.max.max(editor.min + Vec2::splat(1.));
                             let mut field_ui = ui.new_child(UiBuilder::new().max_rect(editor));
                             let input = TextEdit::singleline(&mut self.query)
                                 .id(input_id)
@@ -452,7 +483,6 @@ impl Filter {
                                 .desired_width(editor.width())
                                 .font(TextStyle::Monospace)
                                 .text_color(if self.bypass { c.muted } else { c.ink })
-                                .hint_text(format!("Ctrl+F · {}, data…", self.keys[..3].join(", ")))
                                 .show(&mut field_ui);
                             if self.bypass {
                                 ui.painter().hline(
@@ -495,7 +525,7 @@ impl Filter {
                             toggle |= ui
                                 .add_sized(
                                     ui.available_size(),
-                                    Button::new("Quick Filter").selected(self.quick.is_some()),
+                                    toggle_button("Quick Filter", self.quick.is_some(), c),
                                 )
                                 .on_hover_text("Ctrl+Shift+F")
                                 .clicked();
@@ -505,12 +535,11 @@ impl Filter {
                                 if ui
                                     .add_sized(
                                         ui.available_size(),
-                                        Button::new(if self.bypass {
-                                            "Resume"
-                                        } else {
-                                            "Show all"
-                                        })
-                                        .selected(self.bypass),
+                                        toggle_button(
+                                            if self.bypass { "Resume" } else { "Show all" },
+                                            self.bypass,
+                                            c,
+                                        ),
                                     )
                                     .on_hover_text("Alt+B")
                                     .clicked()
@@ -520,52 +549,70 @@ impl Filter {
                             });
                         });
                         grid.cell(|ui| {
-                            ui.menu_button("Saved", |ui| {
-                                if ui
-                                    .add_enabled(
-                                        !self.valid.is_empty() && !self.saved.contains(&self.valid),
-                                        Button::new("Save current filter"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.saved.push(self.valid.clone());
-                                }
-                                let mut remove = None;
-                                for (i, s) in self.saved.iter().enumerate() {
-                                    ui.horizontal(|ui| {
+                            let saved = ui.add_sized(ui.available_size(), Button::new("Saved"));
+                            Popup::menu(&saved)
+                                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    popup_style(ui, 285.);
+                                    if ui
+                                        .add_enabled(
+                                            !self.valid.is_empty()
+                                                && !self.saved.contains(&self.valid),
+                                            Button::new("Save current filter"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.saved.push(self.valid.clone());
+                                    }
+                                    let mut remove = None;
+                                    for (i, s) in self.saved.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui.button(s).clicked() {
+                                                self.query = s.clone();
+                                                edited = true;
+                                                ui.close();
+                                            }
+                                            if icon_button(ui, "remove", "Forget") {
+                                                remove = Some(i);
+                                            }
+                                        });
+                                    }
+                                    if let Some(i) = remove {
+                                        self.saved.remove(i);
+                                    }
+                                    ui.separator();
+                                    ui.weak("Recent");
+                                    for s in &self.recent {
                                         if ui.button(s).clicked() {
                                             self.query = s.clone();
                                             edited = true;
                                             ui.close();
                                         }
-                                        if icon_button(ui, "remove", "Forget") {
-                                            remove = Some(i);
-                                        }
-                                    });
-                                }
-                                if let Some(i) = remove {
-                                    self.saved.remove(i);
-                                }
-                                ui.separator();
-                                ui.weak("Recent");
-                                for s in &self.recent {
-                                    if ui.button(s).clicked() {
-                                        self.query = s.clone();
-                                        edited = true;
-                                        ui.close();
                                     }
-                                }
-                            });
+                                });
                         });
                         grid.cell(|ui| {
-                            ui.add_sized(ui.available_size(), Button::new("?"))
-                                .on_hover_text(help);
+                            let syntax = ui
+                                .add_sized(ui.available_size(), Button::new("?"))
+                                .on_hover_text("Filter syntax");
+                            Popup::menu(&syntax).show(|ui| {
+                                if let Some(example) = completion::examples(ui, &self.keys) {
+                                    self.query = example.to_owned();
+                                    edited = true;
+                                    ui.close();
+                                }
+                            });
                         });
                         input
                     },
                 )
-            })
-            .inner;
+            });
+        ui.painter().hline(
+            bar.response.rect.x_range(),
+            bar.response.rect.bottom() - 0.5,
+            Stroke::new(1_f32, c.line),
+        );
+        let input = bar.inner;
         if edited {
             self.completion = Default::default();
             self.apply();
@@ -608,12 +655,17 @@ impl Filter {
             self.completion = Default::default();
             self.counts(&q.field);
             let mut close = false;
-            let mut cancel = false;
             let old = q.field.clone();
             SidePanel::right("quick")
                 .exact_width(295.)
-                .frame(strip(c.panel))
+                .frame(Frame::new().fill(c.panel).inner_margin(Margin {
+                    left: 8,
+                    right: 7,
+                    top: 7,
+                    bottom: 7,
+                }))
                 .show_inside(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.;
                     let opts = self
                         .keys
                         .iter()
@@ -623,7 +675,7 @@ impl Filter {
                     grid(
                         ui,
                         "quick-field",
-                        vec![fill(), fixed(28.)],
+                        vec![fill(), fixed(24.)],
                         1,
                         29.,
                         5.,
@@ -657,8 +709,13 @@ impl Filter {
                                 } else {
                                     c.blue
                                 };
-                                let btn =
-                                    Button::new(RichText::new(label).color(color)).selected(active);
+                                let btn = Button::new(RichText::new(label).color(color));
+                                let btn = if active {
+                                    btn.fill(if exclude { c.paper } else { c.sel })
+                                        .stroke(Stroke::new(1_f32, color))
+                                } else {
+                                    btn
+                                };
                                 if ui.add_sized(ui.available_size(), btn).clicked() {
                                     q.exclude = exclude;
                                 }
@@ -667,7 +724,13 @@ impl Filter {
                     });
                     let search = ui.add(
                         TextEdit::singleline(&mut q.search)
-                            .hint_text("Search values and names…")
+                            .font(TextStyle::Monospace)
+                            .margin(Margin::symmetric(8, 7))
+                            .hint_text(
+                                RichText::new("Search values and names…")
+                                    .monospace()
+                                    .color(c.muted.gamma_multiply(0.62)),
+                            )
                             .desired_width(f32::INFINITY),
                     );
                     if toggle {
@@ -701,9 +764,13 @@ impl Filter {
                             close = true;
                         }
                     }
+                    ui.spacing_mut().interact_size.y = 24.;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().button_padding.x = 6.;
-                        let all = ui.button("All").clicked();
+                        ui.spacing_mut().button_padding = vec2(6., 1.);
+                        ui.spacing_mut().interact_size.y = 24.;
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        ui.style_mut().override_font_id = Some(FontId::proportional(12.));
+                        let all = ui.button("Select all").clicked();
                         if ui.button("Clear").clicked() {
                             q.selected.clear();
                         }
@@ -715,13 +782,16 @@ impl Filter {
                                 }
                             }
                         }
-                        if ui
-                            .button(if q.alpha { "Value ↑" } else { "Count ↓" })
-                            .clicked()
-                        {
-                            q.alpha = !q.alpha;
-                        }
+                        right(ui, |ui| {
+                            if ui
+                                .button(if q.alpha { "Value ↑" } else { "Count ↓" })
+                                .clicked()
+                            {
+                                q.alpha = !q.alpha;
+                            }
+                        });
                     });
+                    ui.spacing_mut().interact_size.y = 29.;
                     if q.alpha {
                         visible.sort_unstable_by_key(|p| p.0);
                     }
@@ -729,18 +799,62 @@ impl Filter {
                         .frame(Frame::new())
                         .show_inside(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.set_min_height(34.);
-                                ui.small(format!("{} selected", q.selected.len()));
+                                ui.set_min_height(29.);
+                                ui.spacing_mut().button_padding.x = 8.;
+                                ui.spacing_mut().item_spacing.x = 5.;
+                                let summary = if q.selected.is_empty() {
+                                    "No restriction".into()
+                                } else {
+                                    format!("{} selected", q.selected.len())
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!(
+                                            "{summary} · {} listed",
+                                            format_count(visible.len() as u64)
+                                        ))
+                                        .size(12.)
+                                        .color(c.muted),
+                                    )
+                                    .truncate(),
+                                );
                                 right(ui, |ui| {
                                     close |= primary(ui, "Done", true);
-                                    cancel = ui.button("Cancel").clicked();
-                                    if ui.button("Reset").clicked() {
+                                    if ui
+                                        .add_enabled(!q.selected.is_empty(), Button::new("Reset"))
+                                        .clicked()
+                                    {
                                         q.selected.clear();
                                     }
                                 });
                             });
                         });
                     ui.spacing_mut().item_spacing.y = 0.;
+                    let mut list = ui.available_rect_before_wrap();
+                    list.max.y -= 6.;
+                    ui.painter().rect(
+                        list,
+                        0.,
+                        c.paper,
+                        Stroke::new(1_f32, c.line),
+                        StrokeKind::Inside,
+                    );
+                    if visible.is_empty() {
+                        let msg = Rect::from_min_size(
+                            list.min + Vec2::splat(1.),
+                            vec2((list.width() - 2.).max(0.), 28.),
+                        );
+                        ui.painter().rect_filled(msg, 0., c.panel);
+                        ui.painter().text(
+                            msg.left_center() + vec2(10., 0.),
+                            Align2::LEFT_CENTER,
+                            "No matching values in this view.",
+                            FontId::proportional(12.),
+                            c.muted,
+                        );
+                    }
+                    let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list.shrink(1.)));
+                    let ui = &mut list_ui;
                     ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
                         ui,
                         29.,
@@ -798,7 +912,7 @@ impl Filter {
                                 ui.painter().text(
                                     r.right_center() - vec2(9., 0.),
                                     Align2::RIGHT_CENTER,
-                                    count.to_string(),
+                                    format_count(**count),
                                     FontId::monospace(12.),
                                     c.muted,
                                 );
@@ -814,9 +928,7 @@ impl Filter {
                         },
                     );
                 });
-            let next = if cancel {
-                q.original.clone()
-            } else if q.selected.is_empty() {
+            let next = if q.selected.is_empty() {
                 q.base.clone()
             } else {
                 let prefix = if q.base.is_empty() {
@@ -837,7 +949,7 @@ impl Filter {
                 self.query = next;
                 self.apply();
             }
-            if !close && !cancel {
+            if !close && !find {
                 self.quick = Some(q)
             } else {
                 self.remember();

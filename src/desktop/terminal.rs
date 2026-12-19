@@ -217,7 +217,11 @@ impl App {
         let mut error = None;
         let offset = s.offset;
         TopBottomPanel::bottom("terminal-controls")
-            .frame(strip(palette(ui.ctx()).panel))
+            .frame(
+                Frame::new()
+                    .fill(palette(ui.ctx()).panel)
+                    .inner_margin(Margin::symmetric(10, 8)),
+            )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     if line {
@@ -301,7 +305,7 @@ impl App {
         }
         Frame::new()
             .fill(color(&Value::Null, 0))
-            .inner_margin(8)
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ScrollArea::both().show(ui, |ui| s.draw(ui));

@@ -153,6 +153,22 @@ fn defaults(k: Option<Kind>) -> Vec<Column> {
     v.extend([Bytes, Hex, Ascii]);
     v
 }
+fn table_text(ui: &Ui, r: Rect, label: &str, color: Color32, code: bool, right: bool) {
+    let rect = r.shrink2(vec2(8., 0.));
+    let (pos, align) = if right {
+        (rect.right_center(), Align2::RIGHT_CENTER)
+    } else {
+        (rect.left_center(), Align2::LEFT_CENTER)
+    };
+    let font = if code {
+        FontId::monospace(13.)
+    } else {
+        FontId::proportional(12.)
+    };
+    ui.painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .text(pos, align, label, font, color);
+}
 fn title(col: Column, k: Option<Kind>) -> &'static str {
     use Column::*;
     use Kind::*;
@@ -306,6 +322,7 @@ impl Traffic {
     }
     pub fn latest(&mut self) {
         self.jump = None;
+        self.inspection = Value::Null;
         self.tail = true;
         self.scroll = Some(self.total);
     }
@@ -335,6 +352,7 @@ impl Traffic {
         if self.previous != args {
             self.epoch += 1;
             self.previous = args.clone();
+            self.inspection = Value::Null;
             self.page = Value::Null;
             self.field.clear();
             if !self.tail && self.jump.is_none() {
@@ -567,84 +585,86 @@ fn inspector(ui: &mut Ui, data: &Value, ws: &Workspace) -> bool {
     let e = &data["event"];
     let mut close = false;
     let c = palette(ui.ctx());
-    TopBottomPanel::bottom("inspection")
-        .resizable(true)
-        .default_height(175.)
-        .frame(strip(c.panel))
-        .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(format!(
-                    "#{}   {}   {}",
-                    number(&e["seq"]),
-                    text(&e["dir"]),
-                    stamp(number(&e["time"]), ws.clock == "micro")
-                ));
-                if let Ok(n) = ws.get(text(&e["id"])) {
-                    ui.label(&n.name);
-                    ui.label(service(e, n.kind, ws));
-                }
-                for (flag, s) in [("fd", "FD"), ("brs", "BRS"), ("rtr", "RTR")] {
-                    if e[flag] == true {
-                        ui.strong(s);
-                    }
-                }
-                right(ui, |ui| {
-                    close = icon_button(ui, "close", "Close details");
-                    if ui.button("Copy data").clicked() {
-                        ui.ctx().copy_text(text(&e["data"]).into());
-                    }
-                });
-            });
-            ScrollArea::vertical().show(ui, |ui| {
-                if !text(&e["note"]).is_empty() {
-                    ui.label(text(&e["note"]));
-                }
-                let raw = text(&e["data"]);
-                if raw.len() < 2048 {
-                    ui.strong(format!("Payload · {} bytes", (raw.len() + 1) / 3));
-                    ui.monospace(raw);
-                    if let Ok(n) = ws.get(text(&e["id"])) {
-                        ui.monospace(cell(Column::Ascii, e, n, ws));
-                    }
-                } else {
-                    ui.collapsing("Payload", |ui| {
-                        ScrollArea::vertical().max_height(140.).show_rows(
-                            ui,
-                            18.,
-                            raw.len().div_ceil(96),
-                            |ui, r| {
-                                for row in r {
-                                    ui.monospace(&raw[row * 96..((row + 1) * 96).min(raw.len())]);
-                                }
-                            },
-                        );
-                    });
-                }
+    let raw = text(&e["data"]);
+    ui.spacing_mut().item_spacing = vec2(7., 4.);
+    ui.spacing_mut().interact_size.y = 20.;
+    ui.horizontal(|ui| {
+        ui.label(heading_text(&format!(
+            "Payload · {} bytes",
+            (raw.len() + 1) / 3
+        )));
+        for (flag, s) in [("fd", "FD"), ("brs", "BRS"), ("rtr", "RTR")] {
+            if e[flag] == true {
+                ui.label(heading_text(s));
+            }
+        }
+        right(ui, |ui| {
+            close = icon_button(ui, "close", "Close details");
+            if ui.button("Copy data").clicked() {
+                ui.ctx().copy_text(raw.to_owned());
+            }
+        });
+    });
+    ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            if !text(&e["note"]).is_empty() {
+                ui.label(text(&e["note"]));
+            }
+            if !e["decoded"].is_null() {
                 details(ui, &e["decoded"]);
-                let frames = list(&data["frames"]);
-                if !frames.is_empty() {
-                    ui.strong(format!("Frames ({})", frames.len()));
-                    ScrollArea::both()
-                        .id_salt("frames")
-                        .max_height(180.)
-                        .show_rows(ui, 18., frames.len(), |ui, rows| {
-                            for i in rows {
-                                let f = &frames[i];
-                                if f.is_null() {
-                                    ui.weak("Frame expired");
-                                    continue;
-                                }
-                                ui.monospace(format!(
-                                    "{}   {}  {:8}  {}",
-                                    stamp(number(&f["time"]), ws.clock == "micro"),
-                                    text(&f["dir"]),
-                                    text(&f["can"]),
-                                    text(&f["data"])
-                                ));
+            }
+            if raw.len() < 2048 {
+                Grid::new("payload")
+                    .num_columns(2)
+                    .spacing(vec2(12., 4.))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Data (hex)").size(12.).color(c.muted));
+                        ui.monospace(raw);
+                        ui.end_row();
+                        if let Ok(n) = ws.get(text(&e["id"])) {
+                            ui.label(RichText::new("Data (ASCII)").size(12.).color(c.muted));
+                            ui.monospace(cell(Column::Ascii, e, n, ws));
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                ui.collapsing("Payload", |ui| {
+                    ScrollArea::vertical().max_height(140.).show_rows(
+                        ui,
+                        18.,
+                        raw.len().div_ceil(96),
+                        |ui, r| {
+                            for row in r {
+                                ui.monospace(&raw[row * 96..((row + 1) * 96).min(raw.len())]);
                             }
-                        });
-                }
-            });
+                        },
+                    );
+                });
+            }
+            let frames = list(&data["frames"]);
+            if !frames.is_empty() {
+                ui.label(heading_text(&format!("Frames · {}", frames.len())));
+                ScrollArea::both()
+                    .id_salt("frames")
+                    .max_height(180.)
+                    .show_rows(ui, 18., frames.len(), |ui, rows| {
+                        for i in rows {
+                            let f = &frames[i];
+                            if f.is_null() {
+                                ui.weak("Frame expired");
+                                continue;
+                            }
+                            ui.monospace(format!(
+                                "{}   {}  {:8}  {}",
+                                stamp(number(&f["time"]), ws.clock == "micro"),
+                                text(&f["dir"]),
+                                text(&f["can"]),
+                                text(&f["data"])
+                            ));
+                        }
+                    });
+            }
         });
     close
 }
@@ -674,36 +694,91 @@ impl App {
             .filter(|n| layers.is_empty() || layers.contains(&n.id))
             .map(|n| n.kind)
             .collect::<Vec<_>>();
+        let bus_error = text(&self.bus(&self.selected)["error"]).to_owned();
         let f = self.filters.entry(self.selected.clone()).or_default();
         f.ui(ui, &kinds, k.is_none(), &self.ws);
         let t = &mut self.traffic;
-        if !t.inspection.is_null() && inspector(ui, &t.inspection, &self.ws) {
-            t.inspection = Value::Null;
-        }
         let mut cols = vec![];
         let mut context_column = ui.data(|d| d.get_temp::<Column>(Id::new("cell_filter")));
-        let mut width = 24.;
+        let mut width = 20.;
+        let empty = t.total == 0 && t.widths.is_empty();
+        // Like a content-sized table, distribute spare space over the header widths
+        // until the first batch supplies data. Don't override manual column sizing.
+        let mut clock_clicked = false;
+        let hex_width = if empty {
+            76.
+        } else {
+            let longest = list(&t.page["events"])
+                .iter()
+                .map(|e| text(&e["data"]).len())
+                .max()
+                .unwrap_or_default()
+                .min(768);
+            let advance = ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(13.), '0'));
+            (longest as f32 * advance + 17.).max(76.)
+        };
         for col in columns {
-            let w = t.widths.get(&col).copied().unwrap_or(match col {
-                Column::Time => 135.,
-                Column::Dir => 49.,
-                Column::Layer => 132.,
-                Column::Id if matches!(k, Some(Kind::Uds | Kind::Kwp | Kind::Obd)) => 50.,
-                Column::Id => 83.,
-                Column::Service => 175.,
-                Column::Pid => 80.,
-                Column::Value => 110.,
-                Column::Bytes => 55.,
-                Column::Hex => 220.,
-                Column::Ascii => 140.,
+            let w = t.widths.get(&col).copied().unwrap_or(if empty {
+                match col {
+                    Column::Time => {
+                        if self.ws.clock == "micro" {
+                            93.
+                        } else {
+                            70.
+                        }
+                    }
+                    Column::Dir => 34.,
+                    Column::Id => match k {
+                        Some(Kind::Can) => 59.,
+                        Some(Kind::Uds | Kind::Kwp) => 36.,
+                        Some(Kind::J1939 | Kind::J1939Tp) => 43.,
+                        _ => 61.,
+                    },
+                    Column::Bytes => 48.,
+                    Column::Hex => 76.,
+                    Column::Ascii => 86.,
+                    Column::Layer => 45.,
+                    Column::Service => {
+                        if matches!(k, Some(Kind::Uds | Kind::Kwp)) {
+                            57.
+                        } else {
+                            76.
+                        }
+                    }
+                    Column::Pid => 61.,
+                    Column::Value => 46.,
+                }
+            } else {
+                match col {
+                    Column::Time => 127.,
+                    Column::Dir => 39.,
+                    Column::Layer => 132.,
+                    Column::Id if matches!(k, Some(Kind::Uds | Kind::Kwp | Kind::Obd)) => 50.,
+                    Column::Id => 83.,
+                    Column::Service => 175.,
+                    Column::Pid => 80.,
+                    Column::Value => 110.,
+                    Column::Bytes => 48.,
+                    Column::Hex => hex_width,
+                    Column::Ascii => 140.,
+                }
             });
             cols.push((col, width, w));
             width += w;
         }
-        let extra = ui.available_width() - width - 12.;
-        if extra > 0.
-            && !t.widths.contains_key(&Column::Hex)
-            && let Some(i) = cols.iter().position(|v| v.0 == Column::Hex)
+        let extra = ui.available_width() - width;
+        if extra > 0. && empty && !cols.is_empty() {
+            let ratio = (ui.available_width() - 20.) / (width - 20.);
+            width = 20.;
+            for (_, x, w) in &mut cols {
+                *x = width;
+                *w *= ratio;
+                width += *w;
+            }
+        } else if extra > 0.
+            && let Some(i) = cols.iter().rposition(|v| {
+                matches!(v.0, Column::Ascii | Column::Hex) && !t.widths.contains_key(&v.0)
+            })
         {
             cols[i].2 += extra;
             for col in &mut cols[i + 1..] {
@@ -713,10 +788,38 @@ impl App {
         }
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 27.), Sense::hover());
-        ui.painter().rect_filled(header, 0., c.bar);
+        ui.painter().rect_filled(header, 0., c.panel);
+        ui.painter().hline(
+            header.x_range(),
+            header.bottom() - 0.5,
+            Stroke::new(1_f32, c.line),
+        );
+        ui.painter().vline(
+            header.left() + 19.5 - t.offset,
+            header.y_range(),
+            Stroke::new(1_f32, c.line),
+        );
         for &(col, x, w) in &cols {
             let r = Rect::from_min_size(header.min + vec2(x - t.offset, 0.), vec2(w, 27.));
-            row_text(ui, r, title(col, k), c.muted, false);
+            let label = if col == Column::Time {
+                clock_clicked = ui
+                    .interact(
+                        r.shrink2(vec2(4., 0.)),
+                        ui.id().with("clock-header"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Switch time format")
+                    .clicked();
+                if self.ws.clock == "micro" {
+                    "Time (µs/min)"
+                } else {
+                    "Time (µs)"
+                }
+            } else {
+                title(col, k)
+            };
+            table_text(ui, r, label, c.muted, false, false);
             ui.painter()
                 .vline(r.right(), r.y_range(), Stroke::new(1.0_f32, c.line));
             let drag = ui
@@ -731,6 +834,22 @@ impl App {
                     .insert(col, (w + drag.drag_delta().x).clamp(38., 1500.));
             }
         }
+        clip_table_body(ui);
+        if t.total == 0 {
+            ui.painter().text(
+                header.left_bottom() + vec2(12., 10.),
+                Align2::LEFT_TOP,
+                if !bus_error.is_empty() {
+                    &bus_error
+                } else if f.expr().is_null() {
+                    "No captured traffic."
+                } else {
+                    "No matches. Edit the display filter or choose Show all."
+                },
+                FontId::proportional(12.),
+                c.muted,
+            );
+        }
         let mut inspect = None;
         let mut duplicate = None;
         let mut scroll = ScrollArea::both()
@@ -740,12 +859,53 @@ impl App {
         if let Some(i) = t.scroll.take() {
             scroll = scroll.vertical_scroll_offset(i as f32 * 26.);
         }
-        let result = scroll.show_rows(ui, 26., t.total, |ui, rows| {
-            t.first = rows.start;
+        // Reserve virtual rows below the expanded packet. Only the visible
+        // page is searched, and the detail body scrolls independently for large PDUs.
+        let events = list(&t.page["events"]);
+        let start = number(&t.page["start"]) as usize;
+        let expanded = t.inspection["event"]["seq"].as_u64().and_then(|seq| {
+            events
+                .iter()
+                .position(|e| e["seq"] == seq)
+                .map(|index| start + index + 1)
+        });
+        if expanded.is_none() {
+            t.inspection = Value::Null;
+        }
+        let after = expanded.unwrap_or(t.total);
+        let extra = if expanded.is_some() {
+            let frames = list(&t.inspection["frames"]).len();
+            let decoded = usize::from(!t.inspection["event"]["decoded"].is_null());
+            4 + 3 * decoded + if frames > 0 { 1 + frames.min(4) } else { 0 }
+        } else {
+            0
+        };
+        let logical_row = |slot: usize| slot - extra.min(slot.saturating_sub(after));
+        let mut close_detail = false;
+        let result = scroll.show_rows(ui, 26., t.total + extra, |ui, rows| {
+            t.first = logical_row(rows.start);
             ui.set_min_width(width);
-            let events = list(&t.page["events"]);
-            let start = number(&t.page["start"]) as usize;
-            for i in rows {
+            if extra > 0 && rows.start < after + extra && rows.end > after {
+                let y = ui.cursor().top() + (after as f32 - rows.start as f32) * 26.;
+                let rect = Rect::from_min_size(
+                    pos2(ui.clip_rect().left(), y),
+                    vec2(ui.clip_rect().width(), extra as f32 * 26.),
+                );
+                ui.painter().rect_filled(rect, 0., c.panel);
+                let mut detail = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("inspection", t.selection))
+                        .max_rect(rect.shrink2(vec2(12., 6.))),
+                );
+                detail.shrink_clip_rect(rect);
+                close_detail = inspector(&mut detail, &t.inspection, &self.ws);
+            }
+            for slot in rows {
+                if (after..after + extra).contains(&slot) {
+                    ui.add_space(26.);
+                    continue;
+                }
+                let i = logical_row(slot);
                 let (r, response) = ui.allocate_exact_size(
                     vec2(width.max(ui.available_width()), 26.),
                     Sense::click(),
@@ -762,19 +922,27 @@ impl App {
                     ui.painter().rect_filled(r, 0., c.sel);
                 } else if nearby {
                     ui.painter().rect_filled(r, 0., c.panel);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(r.min, vec2(3., r.height())),
+                        0.,
+                        c.muted,
+                    );
                 }
                 ui.painter()
                     .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, c.rule));
-                row_text(
+                glyph(
                     ui,
-                    Rect::from_min_size(r.min, vec2(24., 26.)),
                     if t.inspection["event"]["seq"] == seq {
-                        "▾"
+                        "collapse"
                     } else {
-                        "▸"
+                        "expand"
                     },
-                    c.muted,
-                    false,
+                    14.,
+                )
+                .tint(c.muted)
+                .paint_at(
+                    ui,
+                    Rect::from_center_size(r.left_center() + vec2(10., 0.), Vec2::splat(14.)),
                 );
                 let dir = match text(&e["dir"]) {
                     "RX" => c.green,
@@ -802,12 +970,13 @@ impl App {
                     } else {
                         c.ink
                     };
-                    row_text(
+                    table_text(
                         ui,
                         bounds,
                         &cell(col, e, n, &self.ws),
                         color,
                         !matches!(col, Column::Layer | Column::Service | Column::Value),
+                        col == Column::Bytes,
                     );
                 }
                 if response.double_clicked() {
@@ -816,7 +985,7 @@ impl App {
                     t.selection = seq;
                     if response
                         .interact_pointer_pos()
-                        .is_some_and(|p| p.x < r.left() + 24.)
+                        .is_some_and(|p| p.x < r.left() + 20.)
                         || !t.inspection.is_null()
                     {
                         inspect = Some(seq);
@@ -857,20 +1026,26 @@ impl App {
             }
         });
         t.offset = result.state.offset.x;
-        t.tail = t.jump.is_none()
+        if close_detail {
+            t.inspection = Value::Null;
+        }
+        t.tail = t.inspection.is_null()
+            && t.jump.is_none()
             && result.state.offset.y + result.inner_rect.height() >= result.content_size.y - 2.;
         if !t.tail {
             let r = Rect::from_min_size(
-                result.inner_rect.right_bottom() - vec2(42., 44.),
-                Vec2::splat(29.),
+                result.inner_rect.right_bottom() - vec2(50., 50.),
+                Vec2::splat(34.),
             );
             if ui
-                .put(r, Button::image(glyph(ui, "arrow-down", 16.)))
+                .put(
+                    r,
+                    Button::image(glyph(ui, "arrow-down", 19.).tint(c.blue)).corner_radius(8.),
+                )
                 .on_hover_text("Latest")
                 .clicked()
             {
-                t.scroll = Some(t.total);
-                t.tail = true;
+                t.latest();
             }
         }
         if let Some(seq) = inspect {
@@ -878,9 +1053,29 @@ impl App {
                 t.inspection = Value::Null;
             } else {
                 match self.client.call("trace_inspect", json!({"seq":seq})) {
-                    Ok(v) => t.inspection = v,
+                    Ok(v) => {
+                        t.tail = false;
+                        t.selection = seq;
+                        if let Some(index) =
+                            list(&t.page["events"]).iter().position(|e| e["seq"] == seq)
+                        {
+                            let row = start + index;
+                            let bottom = (result.state.offset.y + result.inner_rect.height()) / 26.;
+                            if row as f32 + 5. > bottom {
+                                t.scroll = Some(row.saturating_sub(2));
+                            }
+                        }
+                        t.inspection = v;
+                    }
                     Err(e) => self.report(e),
                 }
+            }
+        }
+        if clock_clicked {
+            let mut ws = self.ws.clone();
+            ws.clock = if ws.clock == "micro" { "full" } else { "micro" }.into();
+            if let Err(e) = self.commit(ws, &self.selected.clone()) {
+                self.report(e);
             }
         }
         if let Some(e) = duplicate {

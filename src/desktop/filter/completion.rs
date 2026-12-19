@@ -28,6 +28,76 @@ pub(super) fn title(key: &str) -> &'static str {
     }
 }
 
+pub(super) fn examples(ui: &mut Ui, keys: &[&str]) -> Option<&'static str> {
+    let c = palette(ui.ctx());
+    ui.set_width(458.);
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    ui.label(
+        RichText::new("Click to try · right-click a cell for more actions")
+            .size(12.)
+            .color(c.muted),
+    );
+    ui.add_space(6.);
+    let mut selected = None;
+    ScrollArea::vertical().max_height(340.).show(ui, |ui| {
+        for (key, expr, label) in [
+            ("id", "id:100,200", "Either CAN ID"),
+            ("id", "!id:18FE*", "Exclude matching IDs"),
+            ("fd", "fd:true", "CAN FD frames"),
+            ("pgn", "pgn:EEC1", "Acronym or hex PGN"),
+            ("pgn", "pgn:#61444", "Decimal PGN"),
+            ("sa", "sa:00", "Source from backing frame"),
+            ("sid", "sid:22,62", "First byte on the wire"),
+            (
+                "service",
+                "service:22",
+                "Request and replies, including negatives",
+            ),
+            ("nrc", "nrc:78", "Response pending"),
+            ("mode", "mode:01", "OBD-II mode and its replies"),
+            (
+                "dir",
+                "dir:RX len:1..8",
+                "Spaces mean AND · length in bytes",
+            ),
+            (
+                "dir",
+                "(dir:TX | dir:RX) !len:0",
+                "Use | for OR and ! to exclude",
+            ),
+            (
+                "data",
+                r#"data:"FF ?? 00""#,
+                "Anywhere in payload · ?? any byte",
+            ),
+            ("data", "data[0]>=80", "Zero-based index · hex bytes"),
+            ("time", "time:1000..2000", "Timestamp in microseconds"),
+            ("seq", "seq:42", "Sequence number"),
+        ] {
+            if !keys.contains(&key) {
+                continue;
+            }
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 29.), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 0., c.sel);
+            }
+            let code = ui.painter().text(
+                r.left_center() + vec2(6., 0.),
+                Align2::LEFT_CENTER,
+                expr,
+                FontId::monospace(13.),
+                c.blue,
+            );
+            let mut desc = r;
+            desc.min.x = code.right() + 6.;
+            row_text(ui, desc, label, c.ink, false);
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                selected = Some(expr);
+            }
+        }
+    });
+    selected
+}
 struct Item {
     key: String,
     label: String,
@@ -283,8 +353,8 @@ impl Menu {
     fn show(&self, ui: &Ui, anchor: Rect, selected: usize) -> Option<usize> {
         let c = palette(ui.ctx());
         let mut pick = None;
-        let width = (ui.ctx().content_rect().width() * 0.9).min(480.);
-        let top = anchor.left_bottom() + vec2(0., 5.);
+        let width = (ui.ctx().content_rect().width() * 0.9).min(480.) - 2.;
+        let top = anchor.left_bottom() + vec2(-4., 3.);
         Area::new(Id::new("view-completion"))
             .movable(false)
             .fixed_pos(top)
@@ -298,9 +368,15 @@ impl Menu {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         let title = |ui: &mut Ui, s: &str| {
-                            let (r, _) = ui.allocate_exact_size(vec2(width, 26.), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
                             ui.painter().rect_filled(r, 0., c.panel);
-                            row_text(ui, r.shrink2(vec2(4., 0.)), s, c.muted, false);
+                            ui.painter().text(
+                                r.left_center() + vec2(10., 0.),
+                                Align2::LEFT_CENTER,
+                                s,
+                                FontId::proportional(12.),
+                                c.muted,
+                            );
                         };
                         title(ui, &self.heading);
                         for (i, item) in self.items.iter().enumerate() {
@@ -309,16 +385,28 @@ impl Menu {
                             if selected == i || response.hovered() {
                                 ui.painter().rect_filled(r, 0., c.sel);
                             }
-                            let left = r.left() + 4.;
+                            let left = r.left() + 2.;
                             let code = (item.key.chars().count() as f32 * 7.5 + 14.)
                                 .clamp(68., width * 0.56);
                             let bounds = |x: f32, end: f32| {
                                 Rect::from_min_max(pos2(x, r.top()), pos2(end, r.bottom()))
                             };
-                            row_text(ui, bounds(left, left + code), &item.key, c.blue, true);
+                            let code_rect = bounds(left, left + code);
+                            ui.painter()
+                                .with_clip_rect(code_rect.intersect(ui.clip_rect()))
+                                .text(
+                                    code_rect.left_center() + vec2(6., 0.),
+                                    Align2::LEFT_CENTER,
+                                    &item.key,
+                                    FontId::monospace(13.),
+                                    c.blue,
+                                );
                             row_text(
                                 ui,
-                                bounds(left + code, r.right() - 82.),
+                                bounds(
+                                    left + code,
+                                    r.right() - if item.count.is_some() { 82. } else { 10. },
+                                ),
                                 &item.label,
                                 c.ink,
                                 false,
@@ -327,8 +415,8 @@ impl Menu {
                                 ui.painter().text(
                                     r.right_center() - vec2(10., 0.),
                                     Align2::RIGHT_CENTER,
-                                    n.to_string(),
-                                    FontId::monospace(12.),
+                                    format_count(n),
+                                    FontId::proportional(12.),
                                     c.muted,
                                 );
                             }
@@ -339,10 +427,7 @@ impl Menu {
                                 pick = Some(i);
                             }
                         }
-                        title(
-                            ui,
-                            "↑ ↓ move    ·    Tab complete    ·    Enter apply    ·    Esc close",
-                        );
+                        title(ui, "↑ ↓ move · Tab complete · Enter apply · Esc close");
                     });
             });
         pick

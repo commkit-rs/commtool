@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct Monitor {
     name: String,
+    controls: Option<&'static str>,
     page: Value,
     bits: bool,
     delta: bool,
@@ -34,6 +35,7 @@ impl App {
                     l.id.clone(),
                     Monitor {
                         name: text(&v).into(),
+                        controls: None,
                         page: Value::Null,
                         bits: false,
                         delta: false,
@@ -73,16 +75,77 @@ impl App {
         });
     }
 }
-fn ms(ui: &mut Ui, name: &str, value: &mut u64) {
+fn ms(ui: &mut Ui, label: &str, value: &mut u64) {
     ui.horizontal(|ui| {
-        ui.label(name);
-        ui.add(
-            DragValue::new(value)
-                .range(1..=86_400_000)
-                .suffix(" ms")
-                .update_while_editing(false),
-        );
+        ui.label(format!("{label} (ms)"));
+        right(ui, |ui| {
+            numeric(ui, label, value, 1..=86_400_000, 103.);
+        });
     });
+}
+fn mode_picker(ui: &mut Ui, label: &str, value: &mut bool, options: [&str; 2]) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        right(ui, |ui| {
+            choice(
+                ui,
+                label,
+                value,
+                &[(false, options[0].into()), (true, options[1].into())],
+                103.,
+            );
+        });
+    });
+}
+
+// egui keeps one memory-backed popup per viewport. Keep the settings panel
+// separate so its combobox can own that slot while the panel stays open.
+fn controls(
+    ui: &mut Ui,
+    active: &mut Option<&'static str>,
+    icon: &'static str,
+    label: &'static str,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let button = ui.add(
+        Button::image_and_text(glyph(ui, icon, 16.), label)
+            .frame_when_inactive(false)
+            .selected(*active == Some(label)),
+    );
+    if button.clicked() {
+        *active = if *active == Some(label) {
+            None
+        } else {
+            Some(label)
+        };
+    }
+    if *active != Some(label) {
+        return;
+    }
+    let ctx = ui.ctx();
+    // A click in a child list is reported as outside the parent area.
+    let child_click = Popup::is_any_open(ctx)
+        && ctx
+            .pointer_interact_pos()
+            .and_then(|p| ctx.layer_id_at(p))
+            .is_some_and(|l| l.order == Order::Foreground);
+    let mut open = true;
+    Popup::from_response(&button)
+        .open_bool(&mut open)
+        .close_behavior(if child_click {
+            PopupCloseBehavior::IgnoreClicks
+        } else {
+            PopupCloseBehavior::CloseOnClickOutside
+        })
+        .frame(Frame::popup(ui.style()).inner_margin(12))
+        .show(|ui| {
+            ui.set_width(228.);
+            ui.spacing_mut().item_spacing.y = 7.;
+            contents(ui);
+        });
+    if !open {
+        *active = None;
+    }
 }
 impl Monitor {
     fn show(&mut self, ctx: &Context, id: &str, client: &Client) -> bool {
@@ -91,7 +154,11 @@ impl Monitor {
         let paused = self.page["paused"] == true;
         let remaining = number(&self.page["remaining"]);
         TopBottomPanel::top(Id::new(("controls", id)))
-            .frame(strip(c.bar))
+            .frame(
+                Frame::new()
+                    .fill(c.bar)
+                    .inner_margin(Margin::symmetric(9, 5)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (label, icon) = if paused {
@@ -105,26 +172,15 @@ impl Monitor {
                     {
                         action = icon;
                     }
-                    ui.menu_button("View", |ui| {
+                    separator(ui);
+                    controls(ui, &mut self.controls, "passive", "View", |ui| {
                         ui.checkbox(&mut self.bits, "Show bits");
-                        choice(
-                            ui,
-                            "mode",
-                            &mut self.delta,
-                            &[(false, "Normal".into()), (true, "Delta".into())],
-                            100.,
-                        );
+                        mode_picker(ui, "Mode", &mut self.delta, ["Normal", "Delta"]);
                         ms(ui, "Delta hold", &mut self.keep);
                     });
-                    ui.menu_button("Muting", |ui| {
+                    controls(ui, &mut self.controls, "hide", "Muting", |ui| {
                         ms(ui, "Duration", &mut self.duration);
-                        choice(
-                            ui,
-                            "granularity",
-                            &mut self.byte,
-                            &[(false, "Bit".into()), (true, "Byte".into())],
-                            100.,
-                        );
+                        mode_picker(ui, "Granularity", &mut self.byte, ["Bit", "Byte"]);
                         if primary(
                             ui,
                             if remaining > 0 {
@@ -142,7 +198,7 @@ impl Monitor {
                         ui.checkbox(&mut self.hide, "Hide in Delta view");
                         ui.checkbox(&mut self.mute, "Mute in Normal view");
                     });
-                    ui.menu_button("Expiration", |ui| {
+                    controls(ui, &mut self.controls, "clock", "Expiration", |ui| {
                         ui.checkbox(&mut self.expire, "Remove inactive IDs");
                         ms(ui, "Timeout", &mut self.timeout);
                     });
@@ -172,7 +228,7 @@ impl Monitor {
             .frame(strip(c.panel))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(&self.name);
+                    ui.label(heading_text(&self.name));
                     ui.separator();
                     ui.label(format!("{total} IDs"));
                     ui.label(if self.page["paused"] == true {
@@ -204,7 +260,7 @@ impl Monitor {
                             .max()
                             .unwrap_or(0) as f32)
                         .max(ui.available_width());
-                    let (head, _) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
+                    let (head, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
                     ui.painter().rect_filled(head, 0., c.panel);
                     let offsets = [0., 86., 224., 267., 366., 450.];
                     for (x, label) in offsets.into_iter().zip([
@@ -217,12 +273,13 @@ impl Monitor {
                     ]) {
                         row_text(
                             ui,
-                            Rect::from_min_size(head.min + vec2(x, 0.), vec2(136., 28.)),
+                            Rect::from_min_size(head.min + vec2(x, 0.), vec2(136., 30.)),
                             label,
                             c.muted,
                             false,
                         );
                     }
+                    clip_table_body(ui);
                     ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
                         ui,
                         h,

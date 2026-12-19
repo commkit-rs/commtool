@@ -246,11 +246,12 @@ impl Session {
     }
 }
 
-use super::{Duration, HashMap, Instant, egui::*, mpsc, thread, widgets::*};
+use super::{Duration, HashMap, Instant, egui::*, layout, mpsc, thread, widgets::*};
 
 pub(super) fn viewport() -> ViewportId {
     ViewportId::from_hash_of("ECU Catfish")
 }
+const ACTION_WIDTH: f32 = 105.;
 type Job = (&'static str, Value);
 pub(super) struct Window {
     tx: mpsc::Sender<Job>,
@@ -519,91 +520,123 @@ impl Window {
         });
         closed
     }
-    fn body(&mut self, ctx: &Context) {
-        let c = palette(ctx);
-        TopBottomPanel::top("catfish_toolbar")
-            .frame(strip(c.bar))
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(glyph(ui, "catfish", 22.));
-                    ui.strong("ECU Catfish");
-                    ui.separator();
-                    let mut id = self.selected.clone();
-                    let opts = list(&self.workspace["endpoints"])
-                        .iter()
-                        .map(|t| {
-                            (
-                                text(&t["id"]).into(),
-                                format!("{} · {}", text(&t["name"]), text(&t["protocol"]["kind"])),
-                            )
-                        })
-                        .collect::<Vec<_>>();
+    fn toolbar(&mut self, ui: &mut Ui) {
+        use layout::{fill, fixed};
+        let c = palette(ui.ctx());
+        let opts = list(&self.workspace["endpoints"])
+            .iter()
+            .map(|t| {
+                (
+                    text(&t["id"]).to_owned(),
+                    format!("{} · {}", text(&t["name"]), text(&t["protocol"]["kind"])),
+                )
+            })
+            .collect::<Vec<_>>();
+        let editable = !self.pending && self.editing.is_none();
+        // Keep the actions in place even when no transport supplies a status.
+        layout::grid(
+            ui,
+            "catfish-controls",
+            vec![
+                fill(),
+                fixed(104.),
+                fixed(70.),
+                fixed(1.),
+                fixed(ACTION_WIDTH),
+                fixed(ACTION_WIDTH),
+            ],
+            1,
+            29.,
+            10.,
+            |grid| {
+                grid.cell(|ui| {
                     if opts.is_empty() {
-                        ui.weak("No transports");
+                        ui.horizontal_centered(|ui| ui.weak("No transports"));
                     } else {
-                        ui.add_enabled_ui(
-                            !self.pending && !self.running && self.editing.is_none(),
-                            |ui| {
-                                if choice(ui, "target", &mut id, &opts, 248.) {
-                                    self.select(id);
-                                }
-                            },
-                        );
+                        let mut id = self.selected.clone();
+                        ui.add_enabled_ui(editable && !self.running, |ui| {
+                            if choice(ui, "target", &mut id, &opts, ui.available_width().max(1.)) {
+                                self.select(id);
+                            }
+                        });
                     }
-                    let target = self.target();
-                    let status = if self.running {
-                        "Running"
-                    } else {
-                        self.connection(target)
-                    };
-                    ui.colored_label(
-                        if matches!(status, "Running" | "Connected") {
-                            c.green
+                });
+                let target = self.target();
+                grid.cell(|ui| {
+                    ui.horizontal_centered(|ui| {
+                        if self.pending {
+                            ui.spinner();
                         } else {
-                            c.muted
-                        },
-                        status,
-                    );
-                    let start =
-                        !target.is_null() && target["passive"] != true && self.editing.is_none();
-                    if primary(
+                            let status = if self.running {
+                                "Running"
+                            } else {
+                                self.connection(target)
+                            };
+                            if !status.is_empty() {
+                                let color = if matches!(status, "Running" | "Connected") {
+                                    c.green
+                                } else {
+                                    c.muted
+                                };
+                                ui.add(Label::new(RichText::new(status).color(color)).truncate())
+                                    .on_hover_text(status);
+                            }
+                        }
+                    });
+                });
+                let start =
+                    !target.is_null() && target["passive"] != true && self.editing.is_none();
+                if grid.cell(|ui| {
+                    primary(
                         ui,
                         if self.running { "Stop" } else { "Start" },
                         !self.pending && (self.running || start),
-                    ) {
-                        if self.running {
-                            self.submit("stop", json!({}));
-                        } else {
-                            let args = json!({
-                                "layer": self.selected,
-                                "binding": target["binding"],
-                                "profile": self.profile
-                            });
-                            self.submit("start", args);
-                        }
+                    )
+                }) {
+                    if self.running {
+                        self.submit("stop", json!({}));
+                    } else {
+                        let args = json!({"layer":self.selected,"binding":target["binding"],"profile":self.profile});
+                        self.submit("start", args);
                     }
-                    ui.separator();
-                    ui.add_enabled_ui(!self.pending && self.editing.is_none(), |ui| {
-                        if ui
-                            .add_enabled(!self.target().is_null(), Button::new("Open profile"))
-                            .clicked()
-                        {
-                            let args = json!({"layer":self.selected});
-                            self.submit("load", args);
-                        }
-                        if ui
-                            .add_enabled(!self.profile.is_null(), Button::new("Save profile"))
-                            .clicked()
-                        {
-                            let args = json!({"profile":self.profile});
-                            self.submit("save", args);
-                        }
-                    });
-                    if self.pending {
-                        ui.spinner();
+                }
+                grid.cell(|ui| ui.horizontal_centered(separator));
+                grid.cell(|ui| {
+                    if ui
+                        .add_enabled(
+                            editable && !self.target().is_null(),
+                            Button::new("Open profile").min_size(ui.available_size()),
+                        )
+                        .clicked()
+                    {
+                        self.submit("load", json!({"layer":self.selected}));
                     }
                 });
-            });
+                grid.cell(|ui| {
+                    if ui
+                        .add_enabled(
+                            editable && !self.profile.is_null(),
+                            Button::new("Save profile").min_size(ui.available_size()),
+                        )
+                        .clicked()
+                    {
+                        self.submit("save", json!({"profile":self.profile}));
+                    }
+                });
+            },
+        );
+    }
+
+    fn body(&mut self, ctx: &Context) {
+        let strip = |color| {
+            Frame::new()
+                .fill(color)
+                .inner_margin(Margin::symmetric(14, 8))
+        };
+        let c = palette(ctx);
+        TopBottomPanel::top("catfish_toolbar")
+            .frame(strip(c.bar))
+            .show(ctx, |ui| self.toolbar(ui));
         let protocol = self.target()["protocol"].clone();
         TopBottomPanel::bottom("catfish_status")
             .frame(strip(c.panel))
@@ -627,7 +660,7 @@ impl Window {
         TopBottomPanel::top("catfish_tabs")
             .frame(strip(c.paper))
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut self.activity,
                         false,
@@ -635,14 +668,26 @@ impl Window {
                     );
                     ui.selectable_value(&mut self.activity, true, "Activity");
                     ui.separator();
-                    ui.add(
+                    let gap = ui.spacing().item_spacing.x;
+                    let actions = ACTION_WIDTH
+                        + if self.activity {
+                            56. + 2. * gap
+                        } else {
+                            56. + 150. + 3. * gap
+                        };
+                    ui.add_sized(
+                        [(ui.available_width() - actions).max(80.), 29.],
                         TextEdit::singleline(&mut self.search)
                             .hint_text("Search…")
-                            .desired_width(186.),
+                            .margin(Margin::symmetric(7, 4))
+                            .vertical_align(Align::Center),
                     );
                     if self.activity {
                         ui.checkbox(&mut self.follow, "Follow");
-                        if ui.button("Clear").clicked() {
+                        if ui
+                            .add_sized([ui.available_width(), 29.], Button::new("Clear"))
+                            .clicked()
+                        {
                             self.events.clear();
                         }
                     } else {
@@ -674,7 +719,10 @@ impl Window {
                                     });
                                     self.submit("apply", args);
                                 }
-                                if primary(ui, "Add rule", true) {
+                                let add = Button::new(RichText::new("Add rule").color(c.paper))
+                                    .fill(c.blue)
+                                    .stroke(Stroke::NONE);
+                                if ui.add_sized([ui.available_width(), 29.], add).clicked() {
                                     let blank = json!({
                                         "diagnostic":null,
                                         "enabled":true,
@@ -717,7 +765,7 @@ impl Window {
     }
 
     fn import_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             let mut sources = vec![(false, "Local capture".into())];
             if !self.file.is_null() {
                 sources.push((true, text(&self.file["name"]).into()));
@@ -753,9 +801,18 @@ impl Window {
                     .unwrap_or(0);
                 self.stream = opts.get(i).map(|p| p.0.clone()).unwrap_or_default();
             }
-            choice(ui, "stream", &mut self.stream, &opts, 335.);
+            choice(
+                ui,
+                "stream",
+                &mut self.stream,
+                &opts,
+                (ui.available_width() - ACTION_WIDTH - ui.spacing().item_spacing.x).max(80.),
+            );
             if ui
-                .add_enabled(!opts.is_empty(), Button::new("Import rules"))
+                .add_enabled(
+                    !opts.is_empty(),
+                    Button::new("Import rules").min_size(vec2(ACTION_WIDTH, 29.)),
+                )
                 .clicked()
                 && let Some((auto, id)) = self.stream.split_once(':')
             {
@@ -781,12 +838,14 @@ impl Window {
                 options.push((d["kind"].clone(), text(&d["kind"]).into()));
             }
             choice(ui, "type", &mut rule["diagnostic"], &options, 138.);
-            ui.label("Delay");
+            ui.label("Delay (ms)");
             let mut delay = number(&rule["delay_ms"]);
-            ui.add(
-                DragValue::new(&mut delay)
-                    .range(0..=u32::MAX as u64)
-                    .suffix(" ms"),
+            numeric(
+                ui,
+                ("delay", &self.selected, index),
+                &mut delay,
+                0..=u64::from(u32::MAX),
+                98.,
             );
             rule["delay_ms"] = json!(delay);
             if index < list(&self.profile["rules"]).len() && ui.button("Remove").clicked() {
@@ -847,11 +906,15 @@ impl Window {
             })
             .collect::<Vec<_>>();
         if rows.is_empty() {
-            ui.weak(if rules.is_empty() {
-                "No rules"
-            } else {
-                "No matches"
-            });
+            Frame::new()
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.weak(if rules.is_empty() {
+                        "No rules"
+                    } else {
+                        "No matches"
+                    });
+                });
             return;
         }
         let width = ((ui.available_width() - 415.) / 2.).max(157.);
@@ -910,7 +973,7 @@ impl Window {
     }
     fn activity_ui(&self, ui: &mut Ui, query: &str) {
         let c = palette(ui.ctx());
-        let width = (ui.available_width() - 430.).max(300.);
+        let width = (ui.available_width() - 420.).max(300.);
         let rows = self
             .events
             .iter()
@@ -980,7 +1043,7 @@ fn wire_label(ui: &mut Ui, value: String, width: f32) {
 fn heading(ui: &mut Ui, widths: &[f32], labels: &[&str]) {
     let c = palette(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(widths.iter().sum(), 28.), Sense::hover());
-    ui.painter().rect_filled(r, 0., c.bar);
+    ui.painter().rect_filled(r, 0., c.panel);
     let mut p = r.min;
     for (&w, label) in widths.iter().zip(labels) {
         row_text(
@@ -992,4 +1055,5 @@ fn heading(ui: &mut Ui, widths: &[f32], labels: &[&str]) {
         );
         p.x += w;
     }
+    clip_table_body(ui);
 }

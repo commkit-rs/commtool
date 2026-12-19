@@ -41,7 +41,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())?;
             fs::write(
                 out.join(path.file_name().unwrap()).with_extension("mask"),
-                render(&tree, 48),
+                // Concatenated RGBA rasters, indexed by physical size in widgets::glyph.
+                (12..=48)
+                    .flat_map(|size| render(&tree, size))
+                    .collect::<Vec<_>>(),
             )?;
         }
     }

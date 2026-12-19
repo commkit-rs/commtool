@@ -142,12 +142,14 @@ impl App {
         let shortcuts = "Double-click a row to reuse it\n↑ / ↓  History\nEnter  Send\nShift+Enter  Send and retain";
         let tabs = Frame::new()
             .fill(c.panel)
-            .inner_margin(Margin::symmetric(9, 0))
+            .inner_margin(Margin::symmetric(9, 1))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_min_height(34.);
                     ui.spacing_mut().item_spacing.x = 2.;
                     if timer {
+                        ui.spacing_mut().button_padding.x = 8.;
+                        ui.spacing_mut().item_spacing.x = 0.;
                         for (tester, label) in [(false, "Send"), (true, "Tester present")] {
                             let selected = d.tester == tester;
                             let color = if selected { c.blue } else { c.ink };
@@ -170,13 +172,15 @@ impl App {
                             }
                         }
                     } else {
-                        ui.strong(if typed {
+                        ui.label(heading_text(if typed {
                             "Send request"
                         } else if kind == Can {
                             "Send frame"
+                        } else if kind == Uart {
+                            "Send bytes"
                         } else {
                             "Send message"
-                        });
+                        }));
                     }
                     if ch["serving"] == true {
                         ui.colored_label(c.green, "Serving requests");
@@ -184,7 +188,9 @@ impl App {
                         ui.colored_label(c.blue, "Waiting for reply");
                     }
                     right(ui, |ui| {
-                        ui.weak("Shortcuts").on_hover_text(shortcuts);
+                        ui.add_space(8.);
+                        ui.label(RichText::new("Shortcuts").size(12.).color(c.muted))
+                            .on_hover_text(shortcuts);
                         if let Some(ms) = remaining {
                             stop = ui.button("Stop").clicked();
                             ui.colored_label(
@@ -200,135 +206,146 @@ impl App {
             tabs.response.rect.top(),
             Stroke::new(1_f32, c.line),
         );
+        ui.painter().hline(
+            tabs.response.rect.x_range(),
+            tabs.response.rect.bottom() - 0.5,
+            Stroke::new(1_f32, c.line),
+        );
         let mut inputs = Vec::new();
-        strip(c.paper).show(ui, |ui| {
-            if d.tester {
-                layout::grid(
-                    ui,
-                    "tester",
-                    vec![fill(), fixed(122.), fixed(78.)],
-                    1,
-                    50.,
-                    10.,
-                    |grid| {
-                        grid.cell(|ui| {
-                            caption(ui, "Message (hex)");
-                            inputs.push(entry(
-                                ui,
-                                d.tester_message
-                                    .get_or_insert_with(|| n.tester_present().to_owned()),
-                            ));
-                        });
-                        grid.cell(|ui| {
-                            caption(ui, "Interval (ms)");
-                            ui.add_sized(
-                                [ui.available_width(), 28.],
-                                DragValue::new(&mut cfg.interval)
-                                    .update_while_editing(false)
-                                    .range(1..=3600000),
-                            );
-                        });
-                        grid.cell(|ui| {
-                            ui.add_space(20.);
-                            send = primary(
-                                ui,
-                                if remaining.is_some() {
-                                    "Restart"
-                                } else {
-                                    "Start"
-                                },
-                                active,
-                            );
-                        });
-                    },
-                );
-            } else if !typed {
-                let mut tracks = vec![fill(), fixed(62.)];
-                if matches!(kind, Can | J1939Tp) {
-                    tracks.insert(0, fixed(if kind == Can { 124. } else { 178. }));
-                }
-                layout::grid(ui, "raw-send", tracks, 1, 50., 10., |grid| {
+        Frame::new()
+            .fill(c.paper)
+            .inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 10,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 9.;
+                if d.tester {
+                    layout::grid(
+                        ui,
+                        "tester",
+                        vec![fill(), fixed(122.), fixed(78.)],
+                        1,
+                        50.,
+                        10.,
+                        |grid| {
+                            grid.cell(|ui| {
+                                caption(ui, "Message (hex)");
+                                inputs.push(entry(
+                                    ui,
+                                    d.tester_message
+                                        .get_or_insert_with(|| n.tester_present().to_owned()),
+                                ));
+                            });
+                            grid.cell(|ui| {
+                                caption(ui, "Interval (ms)");
+                                numeric(
+                                    ui,
+                                    (&n.id, "tester-interval"),
+                                    &mut cfg.interval,
+                                    1..=3_600_000,
+                                    ui.available_width(),
+                                );
+                            });
+                            grid.cell(|ui| {
+                                ui.add_space(20.);
+                                send = primary(
+                                    ui,
+                                    if remaining.is_some() {
+                                        "Restart"
+                                    } else {
+                                        "Start"
+                                    },
+                                    active,
+                                );
+                            });
+                        },
+                    );
+                } else if !typed {
+                    let mut tracks = vec![fill(), fixed(70.)];
                     if matches!(kind, Can | J1939Tp) {
+                        tracks.insert(0, fixed(if kind == Can { 116. } else { 178. }));
+                    }
+                    layout::grid(ui, "raw-send", tracks, 1, 50., 10., |grid| {
+                        if matches!(kind, Can | J1939Tp) {
+                            grid.cell(|ui| {
+                                caption(
+                                    ui,
+                                    if kind == Can {
+                                        "CAN ID (hex)"
+                                    } else {
+                                        "PGN (hex)"
+                                    },
+                                );
+                                inputs.push(if kind == J1939Tp {
+                                    pgn_entry(ui, &mut d.address)
+                                } else {
+                                    entry(ui, &mut d.address)
+                                });
+                            });
+                        }
                         grid.cell(|ui| {
                             caption(
                                 ui,
                                 if kind == Can {
-                                    "CAN ID (hex)"
+                                    "CAN data (hex)"
                                 } else {
-                                    "PGN (hex)"
+                                    "Data (hex)"
                                 },
                             );
-                            inputs.push(if kind == J1939Tp {
-                                pgn_entry(ui, &mut d.address)
-                            } else {
-                                entry(ui, &mut d.address)
-                            });
+                            inputs.push(entry(ui, &mut d.manual));
                         });
-                    }
-                    grid.cell(|ui| {
-                        caption(
-                            ui,
-                            if kind == Can {
-                                "CAN data (hex)"
-                            } else {
-                                "Data (hex)"
-                            },
-                        );
-                        inputs.push(entry(ui, &mut d.manual));
+                        grid.cell(|ui| {
+                            ui.add_space(20.);
+                            send = primary(ui, "Send", can_send);
+                        });
                     });
-                    grid.cell(|ui| {
-                        ui.add_space(20.);
-                        send = primary(ui, "Send", can_send);
-                    });
-                });
-            } else {
-                d.diagnostic_fields(ui, kind, &mut inputs);
-                let args = d.request(kind);
-                let pdu = if args["data"].is_string() {
-                    bytes(&d.manual)
                 } else {
-                    diag::encode(kind, text(&args["service"]), &args["fields"])
-                };
-                ui.horizontal(|ui| {
-                    ui.weak("PDU");
-                    let valid = pdu.is_ok();
-                    let label = match pdu {
-                        Ok(v) => hex(&v),
-                        Err(e) => e,
+                    d.diagnostic_fields(ui, kind, &mut inputs);
+                    let args = d.request(kind);
+                    let pdu = if args["data"].is_string() {
+                        bytes(&d.manual)
+                    } else {
+                        diag::encode(kind, text(&args["service"]), &args["fields"])
                     };
-                    ui.add_sized(
-                        [(ui.available_width() - 132.).max(60.), 22.],
-                        Label::new(RichText::new(&label).monospace().color(if valid {
-                            c.blue
-                        } else {
-                            c.warn
-                        }))
-                        .truncate()
-                        .halign(Align::Min),
-                    )
-                    .on_hover_text(label);
-                    right(ui, |ui| {
-                        send = primary(ui, "Send request", valid && can_send)
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("PDU").size(12.).color(c.muted));
+                        let valid = pdu.is_ok();
+                        let label = match pdu {
+                            Ok(v) => hex(&v),
+                            Err(e) => e,
+                        };
+                        ui.add_sized(
+                            [(ui.available_width() - 132.).max(60.), 22.],
+                            Label::new(RichText::new(&label).monospace().color(if valid {
+                                c.blue
+                            } else {
+                                c.warn
+                            }))
+                            .truncate()
+                            .halign(Align::Min),
+                        )
+                        .on_hover_text(label);
+                        right(ui, |ui| {
+                            send = primary(ui, "Send request", valid && can_send)
+                        });
                     });
-                });
-            }
-            if typed && !d.tester {
-                ui.horizontal(|ui| {
-                    ui.small("No response (ms)");
-                    ui.add(
-                        DragValue::new(&mut cfg.no_response_timeout_ms)
-                            .update_while_editing(false)
-                            .range(1..=3600000),
-                    );
-                    ui.small("Timeout (ms)");
-                    ui.add(
-                        DragValue::new(&mut cfg.timeout_ms)
-                            .update_while_editing(false)
-                            .range(1..=3600000),
-                    );
-                });
-            }
-        });
+                }
+                if typed && !d.tester {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        for (label, value) in [
+                            ("no_response_timeout_ms", &mut cfg.no_response_timeout_ms),
+                            ("timeout_ms", &mut cfg.timeout_ms),
+                        ] {
+                            ui.label(RichText::new(label).size(12.).color(c.muted));
+                            numeric(ui, (&n.id, label), value, 1..=3_600_000, 85.);
+                        }
+                    });
+                }
+            });
         if d.focus
             && let Some(r) = inputs.last()
         {
@@ -572,32 +589,35 @@ fn pid_menu(ui: &mut Ui, sid: &str, parameters: &mut Value, value: &mut String) 
     });
 }
 fn groups(ui: &mut Ui, value: &mut String) {
-    ui.menu_button("PGNs", |ui| {
-        let id = ui.id().with("pgn_search");
-        let mut search = ui
-            .data_mut(|d| d.get_temp::<String>(id))
-            .unwrap_or_default();
-        if ui.text_edit_singleline(&mut search).changed() {
-            ui.data_mut(|d| d.insert_temp(id, search.clone()));
-        }
-        let query = search.to_lowercase();
-        let items = commkit_diag_sae_j1939::PGNS
-            .iter()
-            .map(|g| (crate::j1939::id(g.pgn), crate::j1939::name(g.pgn)))
-            .filter(|(id, name)| {
-                id.to_lowercase().contains(&query) || name.to_lowercase().contains(&query)
-            })
-            .collect::<Vec<_>>();
-        ScrollArea::vertical()
-            .max_height(285.)
-            .show_rows(ui, 23., items.len(), |ui, range| {
-                for i in range {
-                    let (id, name) = &items[i];
-                    if ui.button(format!("{id}  {name}")).clicked() {
-                        *value = id.clone();
-                        ui.close();
+    let button = ui.button("PGNs");
+    Popup::menu(&button)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let id = ui.id().with("pgn_search");
+            let mut search = ui
+                .data_mut(|d| d.get_temp::<String>(id))
+                .unwrap_or_default();
+            if ui.text_edit_singleline(&mut search).changed() {
+                ui.data_mut(|d| d.insert_temp(id, search.clone()));
+            }
+            let query = search.to_lowercase();
+            let items = commkit_diag_sae_j1939::PGNS
+                .iter()
+                .map(|g| (crate::j1939::id(g.pgn), crate::j1939::name(g.pgn)))
+                .filter(|(id, name)| {
+                    id.to_lowercase().contains(&query) || name.to_lowercase().contains(&query)
+                })
+                .collect::<Vec<_>>();
+            ScrollArea::vertical()
+                .max_height(285.)
+                .show_rows(ui, 23., items.len(), |ui, range| {
+                    for i in range {
+                        let (id, name) = &items[i];
+                        if ui.button(format!("{id}  {name}")).clicked() {
+                            *value = id.clone();
+                            ui.close();
+                        }
                     }
-                }
-            });
-    });
+                });
+        });
 }

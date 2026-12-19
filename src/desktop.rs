@@ -384,28 +384,30 @@ impl App {
     }
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.add(glyph(ui, "icon", 22.));
-            ui.strong("Commtool");
-            ui.separator();
-            MenuBar::new().ui(ui, |ui| {
+            ui.add(glyph(ui, "icon", 23.));
+            ui.label(RichText::new("Commtool").font(semibold(14.)));
+            separator(ui);
+            MenuBar::new().style(menu_style).ui(ui, |ui| {
                 ui.menu_button("Config", |ui| {
-                    for (name, method) in [
-                        ("Save .ctcfg     Ctrl+S", "save"),
-                        ("Open .ctcfg    Ctrl+O", "load"),
+                    popup_style(ui, 228.);
+                    for (name, key, method) in [
+                        ("Save .ctcfg", "Ctrl+S", "save"),
+                        ("Load .ctcfg", "Ctrl+O", "load"),
                     ] {
-                        if ui.button(name).clicked() {
+                        if action(ui, name, key) {
                             self.task(method, json!({}));
                             ui.close();
                         }
                     }
                 });
                 ui.menu_button("Logs", |ui| {
-                    for (name, method) in [
-                        ("Save .ctlog     Ctrl+Shift+S", "save_log"),
-                        ("Open .ctlog    Ctrl+Shift+O", "load_log"),
-                        ("Import capture…", "import_capture"),
+                    popup_style(ui, 228.);
+                    for (name, key, method) in [
+                        ("Save .ctlog", "Ctrl+Shift+S", "save_log"),
+                        ("Load .ctlog", "Ctrl+Shift+O", "load_log"),
+                        ("Import capture", "", "import_capture"),
                     ] {
-                        if ui.button(name).clicked() {
+                        if action(ui, name, key) {
                             self.task(method, json!({}));
                             ui.close();
                         }
@@ -414,7 +416,11 @@ impl App {
                     ui.weak("Export");
                     let mut ext = None;
                     for f in list(&self.formats) {
-                        if ui.button(text(&f["name"])).clicked() {
+                        if action(
+                            ui,
+                            &format!("{} (.{})", text(&f["name"]), text(&f["extensions"][0])),
+                            "",
+                        ) {
                             ext = Some(f["extensions"][0].clone());
                             ui.close();
                         }
@@ -424,9 +430,10 @@ impl App {
                     }
                 });
                 ui.menu_button("Tools", |ui| {
+                    popup_style(ui, 228.);
                     if ui
                         .add(Button::image_and_text(
-                            glyph(ui, "catfish", 17.),
+                            glyph(ui, "catfish", 14.),
                             "ECU Catfish",
                         ))
                         .clicked()
@@ -443,6 +450,7 @@ impl App {
                         ui.close();
                     }
                 });
+                ui.spacing_mut().button_padding.x = 8.;
                 if ui
                     .button(if self.ipc.is_some() { "IPC ●" } else { "IPC" })
                     .clicked()
@@ -452,88 +460,208 @@ impl App {
                 if ui.button("Settings").clicked() {
                     self.settings();
                 }
-                ui.separator();
-                ui.weak(format!(
-                    "{}.ctcfg{}",
-                    self.ws.name,
-                    if self.dirty { " *" } else { "" }
-                ));
+                separator(ui);
+                ui.add(
+                    Label::new(format!(
+                        "{}.ctcfg{}",
+                        self.ws.name,
+                        if self.dirty { " *" } else { "" }
+                    ))
+                    .truncate(),
+                );
                 if self.job.is_some() {
                     ui.spinner();
                 }
             });
         });
     }
+    fn workspace_empty(&self) -> bool {
+        self.ws.nodes.is_empty() && self.ws.logs.is_empty()
+    }
+    fn connection_status(&self) -> String {
+        let bus = self.bus(&self.selected);
+        if bus.is_null() {
+            return String::new();
+        }
+        if self
+            .ws
+            .root(&self.selected)
+            .is_ok_and(|l| l.device.starts_with("log:"))
+        {
+            return "Imported · Passive".into();
+        }
+        let parent = self
+            .ws
+            .get(&self.selected)
+            .map_or("", |l| l.parent.as_str());
+        let channel = list(&bus["channels"])
+            .iter()
+            .find(|ch| ch["id"] == self.selected || ch["id"] == parent)
+            .unwrap_or(&Value::Null);
+        if channel["serving"] == true {
+            "Serving requests"
+        } else if bus["recovering"] == true {
+            "Recovering"
+        } else if let Some(s) = bus["error"].as_str() {
+            s
+        } else if bus["connected"] != true {
+            "Disconnected"
+        } else if self.ws.active(&self.selected).is_err() {
+            "Passive · TX disabled"
+        } else if channel["queued"] == true {
+            "Queued behind Tester Present"
+        } else if channel["request"].is_number() {
+            "Waiting for reply"
+        } else {
+            "Connected"
+        }
+        .into()
+    }
+    fn update_indicator(&mut self, ui: &mut Ui) {
+        let c = palette(ui.ctx());
+        let current = env!("CARGO_PKG_VERSION");
+        let status = text(&self.version["status"]);
+        let retry = if self.checking.is_some() {
+            ui.label("Checking for updates…");
+            false
+        } else if status == "available" {
+            let label = format!("Update Available ({})", text(&self.version["version"]));
+            let link = Button::new(
+                RichText::new(label)
+                    .font(semibold(12.))
+                    .color(Color32::from_rgb(35, 22, 9)),
+            )
+            .fill(Color32::from_rgb(255, 157, 56))
+            .stroke(Stroke::NONE);
+            ui.spacing_mut().button_padding = vec2(7., 2.);
+            if ui
+                .add(link)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(update::REPOSITORY)
+                .clicked()
+                && let Err(e) = open::that_detached(update::REPOSITORY)
+            {
+                self.report(e.to_string());
+            }
+            false
+        } else {
+            let (label, color) = match status {
+                "current" => ("Up to date", c.muted),
+                "prerelease" => (
+                    "Pre-release",
+                    if ui.visuals().dark_mode {
+                        Color32::from_rgb(255, 171, 82)
+                    } else {
+                        Color32::from_rgb(170, 77, 0)
+                    },
+                ),
+                _ => ("Check for updates", c.blue),
+            };
+            ui.add(Label::new(RichText::new(label).color(color)).sense(Sense::click()))
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(format!("Commtool {current} · Click to check again"))
+                .clicked()
+        };
+        if retry {
+            self.checking = Some(background(|| Ok(update::check().unwrap_or_default())));
+        }
+    }
     fn footer(&mut self, ui: &mut Ui) {
         let c = palette(ui.ctx());
+        ui.style_mut().override_font_id = Some(FontId::proportional(12.));
+        ui.visuals_mut().override_text_color = Some(c.muted);
+        ui.spacing_mut().interact_size.y = 18.;
+        let status = self.connection_status();
+        let rows = number(&self.live["retained"]);
+        let lost = number(&self.live["lost"]);
+        let count = if self.workspace_empty() {
+            "No interfaces".to_owned()
+        } else if self
+            .filters
+            .get(&self.selected)
+            .is_some_and(|f| !f.expr().is_null())
+        {
+            let nearby = number(&self.live["view"]["nearby"]);
+            let matched = (self.traffic.total as u64).saturating_sub(nearby);
+            format!(
+                "{} of {}{}",
+                format_count(matched),
+                format_count(self.traffic.scope as u64),
+                if nearby > 0 {
+                    format!(" + {nearby} nearby")
+                } else {
+                    " in view".into()
+                }
+            )
+        } else if self.selected == ALL {
+            String::new()
+        } else {
+            format!("{} in view", format_count(self.traffic.total as u64))
+        };
         ui.horizontal(|ui| {
-            ui.small(format!(
-                "{} rows · {:.1} MiB",
-                number(&self.live["retained"]),
-                number(&self.live["retained_bytes"]) as f64 / 1048576.
-            ));
-            if number(&self.live["lost"]) > 0 {
-                ui.colored_label(c.warn, format!("{} expired", self.live["lost"]));
+            let usage = buffer_usage(rows, number(&self.live["retained_bytes"]));
+            ui.label(format!("Buffer {usage}"))
+                .on_hover_text("Master buffer across all sessions");
+            if lost > 0 {
+                ui.colored_label(c.warn, format!("{} expired", format_count(lost)));
             }
-            if icon_button(ui, "remove", "Clear buffer") {
+            if icon_control(
+                ui,
+                "remove",
+                vec2(20., 18.),
+                "Clear master buffer across all sessions",
+            ) {
                 self.dialog = Some(dialogs::Dialog::Clear);
             }
-            ui.separator();
-            ui.small(format!("{} / {}", self.traffic.total, self.traffic.scope));
-            let bus = self.bus(&self.selected);
-            let status = if bus.is_null() {
-                ""
-            } else if let Some(s) = bus["error"].as_str() {
-                s
-            } else if self
-                .ws
-                .root(&self.selected)
-                .is_ok_and(|l| l.device.starts_with("log:"))
-            {
-                "Imported · Passive"
-            } else if bus["recovering"] == true {
-                "Recovering"
-            } else if bus["connected"] == true && self.ws.active(&self.selected).is_err() {
-                "Passive · TX disabled"
-            } else if bus["connected"] == true {
-                "Connected"
+            if !count.is_empty() {
+                ui.label(count);
+            }
+            separator(ui);
+            ui.add_space(7.);
+            let available = ui.available_width();
+            let update_width = if self.version["status"] == "available" {
+                165.
             } else {
-                "Disconnected"
+                120.
             };
+            let status_width = ui
+                .painter()
+                .layout_no_wrap(status.clone(), FontId::proportional(12.), c.muted)
+                .size()
+                .x
+                .min(200.);
+            let free = (available - update_width - 133. - status_width).max(0.);
+            if !self.notice.is_empty() && free > 5. {
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(self.notice.clone(), FontId::proportional(12.), c.muted)
+                    .size()
+                    .x
+                    .min(free);
+                ui.add_sized(
+                    [width, 18.],
+                    Label::new(RichText::new(&self.notice).color(if self.error {
+                        c.warn
+                    } else {
+                        c.muted
+                    }))
+                    .truncate(),
+                )
+                .on_hover_text(&self.notice);
+            }
+            ui.scope(|ui| self.update_indicator(ui));
             right(ui, |ui| {
-                ui.monospace(stamp(
-                    number(&self.live["timestamp_us"]),
-                    self.ws.clock == "micro",
-                ));
-                ui.small(status);
-                match text(&self.version["status"]) {
-                    "available" => {
-                        if ui
-                            .link(format!("Update {}", text(&self.version["version"])))
-                            .clicked()
-                        {
-                            let _ = open::that_detached(update::REPOSITORY);
-                        }
-                    }
-                    "current" => {
-                        ui.small("Up to date");
-                    }
-                    "prerelease" => {
-                        ui.small("Pre-release");
-                    }
-                    _ => {}
+                ui.label(
+                    RichText::new(stamp(
+                        number(&self.live["timestamp_us"]),
+                        self.ws.clock == "micro",
+                    ))
+                    .font(FontId::monospace(13.)),
+                );
+                if !status.is_empty() {
+                    separator(ui);
+                    ui.add(Label::new(&status).truncate()).on_hover_text(status);
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        Label::new(RichText::new(&self.notice).color(if self.error {
-                            c.warn
-                        } else {
-                            c.muted
-                        }))
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.notice);
-                });
             });
         });
     }
@@ -575,16 +703,36 @@ impl App {
                 self.task(if shift { "load_log" } else { "load" }, json!({}));
             }
         }
-        TopBottomPanel::top("toolbar")
-            .frame(strip(c.bar))
+        let toolbar = TopBottomPanel::top("toolbar")
+            .frame(Frame::new().fill(c.bar).inner_margin(Margin {
+                left: 9,
+                right: 9,
+                top: 5,
+                bottom: 6,
+            }))
             .show(ctx, |ui| self.toolbar(ui));
-        TopBottomPanel::bottom("footer")
-            .frame(
-                Frame::new()
-                    .fill(c.panel)
-                    .inner_margin(Margin::symmetric(8, 1)),
-            )
+        toolbar
+            .response
+            .ctx
+            .layer_painter(toolbar.response.layer_id)
+            .hline(
+                toolbar.response.rect.x_range(),
+                toolbar.response.rect.bottom() - 0.5,
+                Stroke::new(1_f32, c.line),
+            );
+        let footer = TopBottomPanel::bottom("footer")
+            .frame(Frame::new().fill(c.panel).inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 6,
+                bottom: 5,
+            }))
             .show(ctx, |ui| self.footer(ui));
+        ctx.layer_painter(footer.response.layer_id).hline(
+            footer.response.rect.x_range(),
+            footer.response.rect.top() + 0.5,
+            Stroke::new(1_f32, c.line),
+        );
         CentralPanel::default()
             .frame(Frame::new().fill(c.paper))
             .show(ctx, |ui| {
@@ -602,16 +750,52 @@ impl App {
                             ui.painter().rect_filled(area, 0., c.panel);
                             self.tree(ui);
                             ui.painter().vline(
-                                area.right(),
+                                area.right() - 0.5,
                                 area.y_range(),
                                 Stroke::new(1.0_f32, c.line),
                             );
                         });
                         grid.cell(|ui| {
                             let layer = self.selected_layer();
-                            TopBottomPanel::top("heading")
-                                .frame(strip(c.paper))
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            let heading = TopBottomPanel::top("heading")
+                                .frame(Frame::new().fill(c.paper).inner_margin(Margin {
+                                    left: 10,
+                                    right: 10,
+                                    top: 7,
+                                    bottom: 8,
+                                }))
+                                .show_separator_line(false)
                                 .show_inside(ui, |ui| self.heading(ui, layer.as_ref()));
+                            ui.painter().hline(
+                                heading.response.rect.x_range(),
+                                heading.response.rect.bottom() - 0.5,
+                                Stroke::new(1_f32, c.line),
+                            );
+                            if self.workspace_empty() {
+                                Frame::new().inner_margin(30).show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 10.;
+                                    ui.label(
+                                        RichText::new("Start a workspace").font(semibold(18.)),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Connect an interface or open a saved configuration.",
+                                        )
+                                        .size(12.)
+                                        .color(c.muted),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if primary(ui, "Add interface", self.job.is_none()) {
+                                            self.task("devices", json!({}));
+                                        }
+                                        if ui.button("Open .ctcfg").clicked() {
+                                            self.task("load", json!({}));
+                                        }
+                                    });
+                                });
+                                return;
+                            }
                             if let Some(n) = layer.as_ref().filter(|l| l.kind == Kind::Terminal) {
                                 self.terminal_ui(ui, n);
                             } else {

@@ -60,55 +60,81 @@ pub(super) enum Dialog {
 impl App {
     pub(super) fn tree(&mut self, ui: &mut Ui) {
         let c = palette(ui.ctx());
-        strip(c.panel).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add(Button::image_and_text(glyph(ui, "device", 16.), "+").frame(false))
-                    .on_hover_text("Add device")
-                    .clicked()
-                {
-                    self.task("devices", json!({}));
-                }
-                let parent = self.selected_layer();
-                let options = parent.as_ref().map_or(&[][..], |p| children(p.kind));
-                ui.add_enabled_ui(!options.is_empty(), |ui| {
-                    ui.menu_button("+ Layer", |ui| {
-                        if let Some(p) = &parent {
-                            for &k in options {
-                                if matches!(k, Terminal | Cobs)
-                                    && self.ws.children(&p.id).any(|l| l.kind == k)
-                                {
-                                    continue;
-                                }
-                                if ui
-                                    .add(Button::image_and_text(glyph(ui, icon(k), 15.), kind(k)))
-                                    .clicked()
-                                {
-                                    let mut n = Layer {
-                                        id: uid(),
-                                        name: kind(k).into(),
-                                        kind: k,
-                                        parent: p.id.clone(),
-                                        passive: self
-                                            .ws
-                                            .root(&p.id)
-                                            .is_ok_and(|l| l.device.starts_with("log:")),
-                                        ..Default::default()
-                                    };
-                                    if k == J1939Tp {
-                                        n.tx = "F9".into();
-                                        n.rx = "00".into();
+        ui.spacing_mut().item_spacing.y = 0.;
+        let bar = Frame::new()
+            .inner_margin(Margin {
+                left: 8,
+                right: 8,
+                top: 7,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    if add_control(ui, "device", false)
+                        .on_hover_text("Add device")
+                        .clicked()
+                    {
+                        self.task("devices", json!({}));
+                    }
+                    let parent = self.selected_layer();
+                    let options = parent.as_ref().map_or(&[][..], |p| children(p.kind));
+                    ui.add_enabled_ui(!options.is_empty(), |ui| {
+                        let layer_icon = if parent
+                            .as_ref()
+                            .is_some_and(|p| matches!(p.kind, Iso | J1939Tp | Cobs))
+                        {
+                            "diagnostics"
+                        } else {
+                            "transport"
+                        };
+                        let button = add_control(ui, layer_icon, !options.is_empty())
+                            .on_hover_text("Add layer");
+                        Popup::menu(&button).show(|ui| {
+                            popup_style(ui, 155.);
+                            if let Some(p) = &parent {
+                                for &k in options {
+                                    if matches!(k, Terminal | Cobs)
+                                        && self.ws.children(&p.id).any(|l| l.kind == k)
+                                    {
+                                        continue;
                                     }
-                                    self.dialog = Some(Dialog::Layer(Box::new(n)));
-                                    ui.close();
+                                    if ui
+                                        .add(Button::image_and_text(
+                                            glyph(ui, icon(k), 15.),
+                                            kind(k),
+                                        ))
+                                        .clicked()
+                                    {
+                                        let mut n = Layer {
+                                            id: uid(),
+                                            name: kind(k).into(),
+                                            kind: k,
+                                            parent: p.id.clone(),
+                                            passive: self
+                                                .ws
+                                                .root(&p.id)
+                                                .is_ok_and(|l| l.device.starts_with("log:")),
+                                            ..Default::default()
+                                        };
+                                        if k == J1939Tp {
+                                            n.tx = "F9".into();
+                                            n.rx = "00".into();
+                                        }
+                                        self.dialog = Some(Dialog::Layer(Box::new(n)));
+                                        ui.close();
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
                 });
             });
-        });
-        ui.separator();
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            bar.response.rect.bottom() - 0.5,
+            Stroke::new(1_f32, c.line),
+        );
         ScrollArea::vertical().id_salt("tree").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             let mut devices = vec![];
@@ -150,28 +176,47 @@ impl App {
                     self.branch(ui, &n, usize::from(group));
                 }
             }
-            ui.add_space(12.);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.add_space(6.);
-                ui.weak("Log windows");
-                right(ui, |ui| {
-                    if icon_button(ui, "add", "Add log window") {
-                        self.dialog = Some(Dialog::Log(Logger {
-                            id: uid(),
-                            name: "Log".into(),
-                            sources: vec![],
-                        }));
-                    }
+            ui.add_space(10.);
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
+            ui.painter().rect_filled(line, 0., c.line);
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 10,
+                    right: 7,
+                    top: 4,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 24.;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Log windows")
+                                .font(semibold(12.))
+                                .color(c.muted),
+                        );
+                        right(ui, |ui| {
+                            if ui
+                                .add_enabled_ui(!self.ws.nodes.is_empty(), |ui| {
+                                    icon_button(ui, "add", "Add log window")
+                                })
+                                .inner
+                            {
+                                self.dialog = Some(Dialog::Log(Logger {
+                                    id: uid(),
+                                    name: "Log".into(),
+                                    sources: vec![],
+                                }));
+                            }
+                        });
+                    })
                 });
-            });
             if item(
                 ui,
                 "logger",
-                "All traffic",
+                "All Sessions",
                 "",
                 0,
-                self.selected == ALL,
+                self.selected == ALL && !self.workspace_empty(),
                 None,
             )
             .clicked()
@@ -183,7 +228,7 @@ impl App {
                     ui,
                     "logger",
                     &log.name,
-                    "",
+                    &log.sources.len().to_string(),
                     0,
                     self.selected == log.id,
                     None,
@@ -212,20 +257,13 @@ impl App {
             kind(n.kind),
             depth,
             self.selected == n.id,
-            dot,
+            Some((dot, self.ws.active(&n.id).is_err())),
         );
         if row.clicked() {
             self.select(&n.id);
         }
         if !n.parent.is_empty() {
             row.dnd_set_drag_payload(n.clone());
-        }
-        if self.ws.active(&n.id).is_err() {
-            let pos = row.rect.left_center() + vec2(17. + 16. * depth as f32, 0.);
-            glyph(ui, "passive", 11.).paint_at(
-                ui,
-                Rect::from_center_size(pos + vec2(5., 6.), Vec2::splat(11.)),
-            );
         }
         if let Some(payload) = row.dnd_hover_payload::<Layer>()
             && payload.parent != n.id
@@ -260,14 +298,59 @@ impl App {
         }
     }
     pub(super) fn heading(&mut self, ui: &mut Ui, n: Option<&Layer>) {
+        if self.workspace_empty() {
+            ui.horizontal(|ui| ui.label(heading_text("Workspace")));
+            return;
+        }
         let name = n
             .map(|l| l.name.clone())
             .or_else(|| self.logger().map(|l| l.name.clone()))
-            .unwrap_or_else(|| "All traffic".into());
+            .unwrap_or_else(|| "All Sessions".into());
         let Some(l) = n else {
             ui.horizontal(|ui| {
-                ui.strong(&name);
+                let reserved = if self.selected == ALL { 112. } else { 187. };
+                let sources = self.logger().map_or_else(
+                    || "All interfaces and layers".to_owned(),
+                    |log| {
+                        log.sources
+                            .iter()
+                            .filter_map(|id| self.ws.get(id).ok())
+                            .map(|n| n.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    },
+                );
+                let c = palette(ui.ctx());
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &name,
+                    0.,
+                    TextFormat {
+                        font_id: semibold(13.),
+                        color: c.ink,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &sources,
+                    7.,
+                    TextFormat {
+                        font_id: FontId::proportional(12.),
+                        color: c.muted,
+                        ..Default::default()
+                    },
+                );
+                ui.add_sized(
+                    [(ui.available_width() - reserved).max(1.), 29.],
+                    Label::new(job).truncate().halign(Align::Min),
+                )
+                .on_hover_text(&sources);
                 right(ui, |ui| {
+                    if self.selected == ALL
+                        && icon_button(ui, "remove", "Clear master buffer across all sessions")
+                    {
+                        self.dialog = Some(Dialog::Clear);
+                    }
                     if self.selected != ALL && icon_button(ui, "remove", "Remove") {
                         self.dialog = Some(Dialog::Remove(self.selected.clone(), name));
                     }
@@ -305,11 +388,10 @@ impl App {
                 .ceil()
                 + 2. * ui.spacing().button_padding.x
                 + gap
-                + 1.
         };
-        let mut actions = button("Configure") + 38.;
+        let mut actions = button("Configure") + 24.;
         if mode {
-            actions += 88. + gap;
+            actions += 70. + gap;
         }
         if monitor {
             actions += button("Monitor");
@@ -318,7 +400,7 @@ impl App {
             actions += button("Filters");
         }
         if connect {
-            actions += button("Disconnect");
+            actions += button(if online { "Disconnect" } else { "Connect" });
         }
         actions += if l.kind == Terminal {
             button("Raw UART") + button("Clear")
@@ -347,15 +429,27 @@ impl App {
                         }
                         let info = if l.parent.is_empty() {
                             if imported {
-                                "Imported capture".into()
+                                "Imported CAN capture".into()
                             } else {
-                                format!(
-                                    "{} {} · {}{}",
-                                    l.device,
-                                    l.interface,
-                                    l.rate,
-                                    if l.fd { " FD" } else { "" }
-                                )
+                                let mut address = self
+                                    .ws
+                                    .device_names
+                                    .get(&l.device)
+                                    .unwrap_or(&l.device)
+                                    .clone();
+                                if !l.interface.is_empty() {
+                                    address.push_str(" · ");
+                                    address.push_str(&l.interface);
+                                }
+                                if l.kind == Uart {
+                                    format!("{address} · {} 8N1", l.rate)
+                                } else {
+                                    format!(
+                                        "{address} · {}{} kbit/s",
+                                        if l.fd { "FD · " } else { "" },
+                                        l.rate as f64 / 1000.
+                                    )
+                                }
                             }
                         } else if matches!(l.kind, Iso | J1939Tp) {
                             format!(
@@ -366,11 +460,21 @@ impl App {
                                 l.rx
                             )
                         } else {
-                            format!(
-                                "{} / {}",
-                                self.ws.get(&l.parent).unwrap().name,
-                                kind(l.kind)
-                            )
+                            let parent = self.ws.get(&l.parent).unwrap();
+                            let link = if matches!(parent.kind, Iso | J1939Tp) {
+                                if parent.fd {
+                                    " · CAN FD"
+                                } else {
+                                    " · Classic CAN"
+                                }
+                            } else {
+                                ""
+                            };
+                            if parent.parent.is_empty() {
+                                format!("{} / {}", parent.name, kind(l.kind))
+                            } else {
+                                format!("{} / {}{link} / {}", root.name, parent.name, kind(l.kind))
+                            }
                         };
                         let c = palette(ui.ctx());
                         let mut job = egui::text::LayoutJob::default();
@@ -378,7 +482,7 @@ impl App {
                             &name,
                             0.,
                             TextFormat {
-                                font_id: FontId::proportional(13.),
+                                font_id: semibold(13.),
                                 color: c.ink,
                                 ..Default::default()
                             },
@@ -401,13 +505,23 @@ impl App {
                         ui.spacing_mut().item_spacing.x = gap;
                         if mode {
                             let mut passive = l.passive;
-                            if choice(
-                                ui,
-                                "mode",
-                                &mut passive,
-                                &[(false, "Active".into()), (true, "Passive".into())],
-                                88.,
-                            ) {
+                            if ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().combo_width = 60.;
+                                    ui.spacing_mut().interact_size.y = 26.;
+                                    ui.spacing_mut().button_padding.x = 6.;
+                                    ui.style_mut().override_font_id =
+                                        Some(FontId::proportional(12.));
+                                    choice(
+                                        ui,
+                                        "mode",
+                                        &mut passive,
+                                        &[(false, "Active".into()), (true, "Passive".into())],
+                                        70.,
+                                    )
+                                })
+                                .inner
+                            {
                                 let mut changed = l.clone();
                                 changed.passive = passive;
                                 if let Err(e) = self.edit(changed) {
@@ -449,12 +563,20 @@ impl App {
                         if ui.button("Configure").clicked() {
                             self.dialog = Some(Dialog::Layer(Box::new(l.clone())));
                         }
+                        let c = palette(ui.ctx());
                         if connect
-                            && primary(
-                                ui,
-                                if online { "Disconnect" } else { "Connect" },
-                                self.job.is_none(),
-                            )
+                            && ui
+                                .add_enabled(
+                                    self.job.is_none(),
+                                    if online {
+                                        Button::new("Disconnect")
+                                    } else {
+                                        Button::new(RichText::new("Connect").color(c.paper))
+                                            .fill(c.blue)
+                                            .stroke(Stroke::NONE)
+                                    },
+                                )
+                                .clicked()
                         {
                             self.task(
                                 if online {
@@ -561,209 +683,58 @@ impl App {
         };
         let mut close = false;
         let mut apply = false;
-        let response = Modal::new(Id::new("configuration")).show(ctx, |ui| {
-            ui.set_width(475.);
-            ui.heading(title);
-            ui.separator();
-            let mut submit = "Apply";
-            ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() - 160.)
-                .show(ui, |ui| match &mut d {
-                    Layer(n) => layer_fields(ui, &self.ws, n),
-                    Add {
-                        devices,
-                        index,
-                        ports,
-                        name,
-                        path,
-                    } => {
-                        submit = "Add";
-                        let choices = list(&devices["devices"])
-                            .iter()
-                            .enumerate()
-                            .map(|(i, d)| (i, text(&d["label"]).to_owned()))
-                            .collect::<Vec<_>>();
-                        let changed = choice(ui, "device", index, &choices, 430.);
-                        let dev = &devices["devices"][*index];
-                        let id = text(&dev["id"]);
-                        if changed || ports.is_empty() {
-                            *name =
-                                self.ws.device_names.get(id).cloned().unwrap_or_else(|| {
-                                    text(&dev["label"]).chars().take(48).collect()
-                                });
-                            ports.clear();
-                            for port in list(&dev["interfaces"]) {
-                                if self.ws.nodes.iter().any(|n| {
-                                    n.parent.is_empty()
-                                        && ((n.device == id && n.interface == text(&port["key"]))
-                                            || port["legacy_id"] == n.device)
-                                }) {
-                                    continue;
-                                }
-                                let can = port["type"] == "CAN";
-                                ports.push((
-                                    port["optional"] != true || list(&dev["interfaces"]).len() == 1,
-                                    crate::config::Layer {
-                                        id: uid(),
-                                        device: id.into(),
-                                        interface: text(&port["key"]).into(),
-                                        name: text(&port["name"]).chars().take(48).collect(),
-                                        kind: if can { Can } else { Uart },
-                                        rate: if can { 500000 } else { 115200 },
-                                        ..Default::default()
-                                    },
-                                ));
-                            }
-                        }
-                        if id == "uart:" {
-                            field(ui, "Serial port", path);
-                        }
-                        if list(&dev["interfaces"]).len() > 1 {
-                            field(ui, "Device name", name);
-                        }
-                        if ports.is_empty() {
-                            ui.weak("All interfaces already added");
-                        }
-                        for (i, (enabled, p)) in ports.iter_mut().enumerate() {
-                            ui.push_id(i, |ui| {
-                                ui.separator();
-                                if list(&dev["interfaces"]).len() > 1 {
-                                    ui.checkbox(enabled, &p.interface);
-                                }
-                                ui.add_enabled_ui(*enabled, |ui| {
-                                    field(ui, "Name", &mut p.name);
-                                    rates(ui, p);
-                                    let spec = list(&dev["interfaces"])
-                                        .iter()
-                                        .find(|item| item["key"] == p.interface);
-                                    if spec.is_some_and(|s| s["listen_only"] != false) {
-                                        ui.checkbox(&mut p.passive, "Passive");
-                                    }
-                                });
-                            });
-                        }
-                        for err in list(&devices["errors"]) {
-                            ui.colored_label(palette(ctx).warn, text(err));
-                        }
-                    }
-                    Device(id, name) => {
-                        field(ui, "Device name", name);
-                        ui.monospace(id.as_str());
-                        for l in self.ws.nodes.iter().filter(|l| l.device == *id) {
-                            ui.label(format!("{}   {}   {}", l.name, l.interface, kind(l.kind)));
-                        }
+        let c = palette(ctx);
+        let id = Id::new("configuration");
+        let width = if matches!(d, Filters(..)) {
+            750_f32
+        } else {
+            460.
+        };
+        let response = Modal::new(id)
+            .area(Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., 34.)))
+            .frame(
+                Frame::window(&ctx.style())
+                    .inner_margin(0)
+                    .corner_radius(5.),
+            )
+            .backdrop_color(Color32::from_rgba_unmultiplied(16, 25, 36, 66))
+            .show(ctx, |ui| {
+                ui.set_width(width.min(ctx.content_rect().width() - 24.) - 2.);
+                ui.spacing_mut().item_spacing.y = 0.;
+                let head = Frame::new()
+                    .fill(c.panel)
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for (label, cmd) in [
-                                ("Connect all", "device_connect"),
-                                ("Disconnect all", "device_disconnect"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    self.task(cmd, json!({"device":id}));
-                                    close = true;
-                                }
-                            }
-                            if ui.button("Add interface").clicked() {
-                                self.task("devices", json!({"device":id}));
+                            ui.label(heading_text(title));
+                            right(ui, |ui| close = icon_button(ui, "close", "Close"));
+                        });
+                    });
+                ui.painter().hline(
+                    head.response.rect.x_range(),
+                    head.response.rect.bottom() - 0.5,
+                    Stroke::new(1_f32, c.line),
+                );
+                Frame::new().inner_margin(14).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 11.;
+                    let submit = ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 220.).max(64.))
+                        .show(ui, |ui| self.dialog_fields(ui, &mut d, &mut close))
+                        .inner;
+                    if self.error {
+                        ui.colored_label(palette(ctx).warn, &self.notice);
+                    }
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        right(ui, |ui| {
+                            apply = primary(ui, submit, true);
+                            if ui.button("Cancel").clicked() {
                                 close = true;
                             }
-                            if ui.button("Remove").clicked() {
-                                self.dialog = Some(RemoveDevice(id.clone()));
-                                close = true;
-                            }
-                        });
-                    }
-                    Log(log) => {
-                        field(ui, "Name", &mut log.name);
-                        for n in &self.ws.nodes {
-                            let mut check = log.sources.contains(&n.id);
-                            let parent = self
-                                .ws
-                                .get(&n.parent)
-                                .map_or(String::new(), |p| format!("{} / ", p.name));
-                            if ui
-                                .checkbox(
-                                    &mut check,
-                                    format!("{parent}{} · {}", n.name, kind(n.kind)),
-                                )
-                                .changed()
-                            {
-                                if check {
-                                    log.sources.push(n.id.clone())
-                                } else {
-                                    log.sources.retain(|x| x != &n.id)
-                                }
-                            }
-                        }
-                    }
-                    Columns(id, visible) => {
-                        traffic::column_picker(ui, self.ws.get(id).ok().map(|l| l.kind), visible)
-                    }
-                    Filters(_, manager, filters) => {
-                        subscription(ui, filters);
-                        ui.separator();
-                        for store in list(&manager["stores"]) {
-                            ui.strong(self.ws.get(text(&store["layer"])).map_or("", |n| &n.name));
-                            filter_list(ui, &store["filters"]);
-                        }
-                        ui.strong(if manager["monitoring"] == true {
-                            "Hardware · monitor active"
-                        } else {
-                            "Hardware filters"
-                        });
-                        filter_list(ui, &manager["combined"]);
-                    }
-                    Settings(limits, clock) => {
-                        ui.horizontal(|ui| {
-                            ui.label("Rows");
-                            ui.add(DragValue::new(&mut limits.rows).range(1024..=10000000));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Buffer (MiB)");
-                            ui.add(DragValue::new(&mut limits.mib).range(1..=16384));
-                        });
-                        choice(
-                            ui,
-                            "clock",
-                            clock,
-                            &[
-                                ("full".into(), "HH:MM:SS.µs".into()),
-                                ("micro".into(), "HH:MM:µs".into()),
-                            ],
-                            180.,
-                        );
-                    }
-                    Ipc(name, v) => {
-                        if v.is_null() {
-                            submit = "Start";
-                            field(ui, "Session name", name);
-                        } else {
-                            submit = "Stop";
-                            ui.label(text(&v["name"]));
-                            ui.monospace(text(&v["endpoint"]));
-                        }
-                    }
-                    Clear => {
-                        submit = "Clear";
-                        ui.label("Clear captured rows from every layer?");
-                    }
-                    Remove(_, name) | RemoveDevice(name) => {
-                        submit = "Remove";
-                        ui.label(format!("Remove {name} and its children?"));
-                    }
+                        })
+                    });
                 });
-            if self.error {
-                ui.colored_label(palette(ctx).warn, &self.notice);
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                right(ui, |ui| {
-                    apply = primary(ui, submit, true);
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                })
             });
-        });
         if apply {
             match self.apply_dialog(&d) {
                 Ok(()) => {
@@ -776,6 +747,215 @@ impl App {
         if !close && !response.should_close() {
             self.dialog = Some(d)
         }
+    }
+    fn dialog_fields(&mut self, ui: &mut Ui, d: &mut Dialog, close: &mut bool) -> &'static str {
+        use Dialog::*;
+        let c = palette(ui.ctx());
+        let mut submit = "Apply";
+        match d {
+            Layer(n) => layer_fields(ui, &self.ws, n),
+            Add {
+                devices,
+                index,
+                ports,
+                name,
+                path,
+            } => {
+                submit = "Add";
+                let choices = list(&devices["devices"])
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (i, text(&d["label"]).to_owned()))
+                    .collect::<Vec<_>>();
+                let changed = choice(ui, "device", index, &choices, 430.);
+                let dev = &devices["devices"][*index];
+                let id = text(&dev["id"]);
+                if changed || ports.is_empty() {
+                    *name = self
+                        .ws
+                        .device_names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| text(&dev["label"]).chars().take(48).collect());
+                    ports.clear();
+                    for port in list(&dev["interfaces"]) {
+                        if self.ws.nodes.iter().any(|n| {
+                            n.parent.is_empty()
+                                && ((n.device == id && n.interface == text(&port["key"]))
+                                    || port["legacy_id"] == n.device)
+                        }) {
+                            continue;
+                        }
+                        let can = port["type"] == "CAN";
+                        ports.push((
+                            port["optional"] != true || list(&dev["interfaces"]).len() == 1,
+                            crate::config::Layer {
+                                id: uid(),
+                                device: id.into(),
+                                interface: text(&port["key"]).into(),
+                                name: text(&port["name"]).chars().take(48).collect(),
+                                kind: if can { Can } else { Uart },
+                                rate: if can { 500000 } else { 115200 },
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+                if id == "uart:" {
+                    field(ui, "Serial port", path);
+                }
+                if list(&dev["interfaces"]).len() > 1 {
+                    field(ui, "Device name", name);
+                }
+                if ports.is_empty() {
+                    ui.weak("All interfaces already added");
+                }
+                for (i, (enabled, p)) in ports.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        ui.separator();
+                        if list(&dev["interfaces"]).len() > 1 {
+                            ui.checkbox(enabled, &p.interface);
+                        }
+                        ui.add_enabled_ui(*enabled, |ui| {
+                            field(ui, "Name", &mut p.name);
+                            rates(ui, p);
+                            let spec = list(&dev["interfaces"])
+                                .iter()
+                                .find(|item| item["key"] == p.interface);
+                            if spec.is_some_and(|s| s["listen_only"] != false) {
+                                ui.checkbox(&mut p.passive, "Passive");
+                            }
+                        });
+                    });
+                }
+                for err in list(&devices["errors"]) {
+                    ui.colored_label(c.warn, text(err));
+                }
+            }
+            Device(id, name) => {
+                field(ui, "Device name", name);
+                ui.monospace(id.as_str());
+                for l in self.ws.nodes.iter().filter(|l| l.device == *id) {
+                    ui.label(format!("{}   {}   {}", l.name, l.interface, kind(l.kind)));
+                }
+                ui.horizontal(|ui| {
+                    for (label, cmd) in [
+                        ("Connect all", "device_connect"),
+                        ("Disconnect all", "device_disconnect"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.task(cmd, json!({"device":id}));
+                            *close = true;
+                        }
+                    }
+                    if ui.button("Add interface").clicked() {
+                        self.task("devices", json!({"device":id}));
+                        *close = true;
+                    }
+                    if ui.button("Remove").clicked() {
+                        self.dialog = Some(RemoveDevice(id.clone()));
+                        *close = true;
+                    }
+                });
+            }
+            Log(log) => {
+                field(ui, "Name", &mut log.name);
+                for n in &self.ws.nodes {
+                    let mut check = log.sources.contains(&n.id);
+                    let parent = self
+                        .ws
+                        .get(&n.parent)
+                        .map_or(String::new(), |p| format!("{} / ", p.name));
+                    if ui
+                        .checkbox(&mut check, format!("{parent}{} · {}", n.name, kind(n.kind)))
+                        .changed()
+                    {
+                        if check {
+                            log.sources.push(n.id.clone())
+                        } else {
+                            log.sources.retain(|x| x != &n.id)
+                        }
+                    }
+                }
+            }
+            Columns(id, visible) => {
+                traffic::column_picker(ui, self.ws.get(id).ok().map(|l| l.kind), visible)
+            }
+            Filters(_, manager, filters) => {
+                subscription(ui, filters);
+                ui.separator();
+                for store in list(&manager["stores"]) {
+                    ui.strong(self.ws.get(text(&store["layer"])).map_or("", |n| &n.name));
+                    filter_list(ui, &store["filters"]);
+                }
+                ui.strong(if manager["monitoring"] == true {
+                    "Hardware · monitor active"
+                } else {
+                    "Hardware filters"
+                });
+                filter_list(ui, &manager["combined"]);
+            }
+            Settings(limits, clock) => {
+                submit = "Save";
+                ui.label(heading_text("Master buffer"));
+                ui.label(
+                    RichText::new(format!(
+                        "{} in use",
+                        buffer_usage(
+                            number(&self.live["retained"]),
+                            number(&self.live["retained_bytes"])
+                        )
+                    ))
+                    .size(12.)
+                    .color(c.muted),
+                );
+                ui.columns(2, |cols| {
+                    cols[0].small("Maximum rows");
+                    cols[0].add_sized(
+                        [cols[0].available_width(), 29.],
+                        DragValue::new(&mut limits.rows).range(1024..=10000000),
+                    );
+                    cols[1].small("Memory limit (MiB)");
+                    cols[1].add_sized(
+                        [cols[1].available_width(), 29.],
+                        DragValue::new(&mut limits.mib).range(1..=16384),
+                    );
+                });
+                ui.label("Time format");
+                choice(
+                    ui,
+                    "clock",
+                    clock,
+                    &[
+                        ("full".into(), "HH:MM:SS.µs".into()),
+                        ("micro".into(), "HH:MM:µs".into()),
+                    ],
+                    180.,
+                );
+            }
+            Ipc(name, v) => {
+                if v.is_null() {
+                    submit = "Start IPC";
+                    field(ui, "Session name", name);
+                    ui.label("Local clients can configure this workspace, open interfaces and send traffic.");
+                } else {
+                    submit = "Stop IPC";
+                    ui.label(text(&v["name"]));
+                    ui.monospace(text(&v["endpoint"]));
+                    ui.small("MCP command");
+                    ui.monospace(format!("commtool --mcp --attach {}", text(&v["name"])));
+                }
+            }
+            Clear => {
+                submit = "Clear";
+                ui.label("Clear captured rows from every layer?");
+            }
+            Remove(_, name) | RemoveDevice(name) => {
+                submit = "Remove";
+                ui.label(format!("Remove {name} and its children?"));
+            }
+        }
+        submit
     }
     fn apply_dialog(&mut self, d: &Dialog) -> Result<()> {
         use Dialog::*;
@@ -866,6 +1046,32 @@ impl App {
         self.commit(ws, &selected)
     }
 }
+fn add_control(ui: &mut Ui, name: &'static str, menu: bool) -> Response {
+    let c = palette(ui.ctx());
+    let width = if menu { 61. } else { 46. };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 29.), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 3., c.sel);
+    }
+    let paint = |name, offset, size| {
+        glyph(ui, name, size)
+            .tint(if ui.is_enabled() {
+                c.ink
+            } else {
+                c.ink.gamma_multiply(0.6)
+            })
+            .paint_at(
+                ui,
+                Rect::from_center_size(rect.left_center() + vec2(offset, 0.), Vec2::splat(size)),
+            );
+    };
+    paint("add", 13.5, 13.);
+    paint(name, 30.5, 17.);
+    if menu {
+        paint("collapse", 47.5, 13.);
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
 fn item(
     ui: &mut Ui,
     glyph_name: &'static str,
@@ -873,8 +1079,9 @@ fn item(
     tag: &str,
     depth: usize,
     selected: bool,
-    dot: Option<Color32>,
+    state: Option<(Option<Color32>, bool)>,
 ) -> Response {
+    let (dot, passive) = state.unwrap_or_default();
     let c = palette(ui.ctx());
     let (r, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), 29.),
@@ -891,36 +1098,57 @@ fn item(
     if selected {
         p.rect_filled(Rect::from_min_size(r.min, vec2(3., r.height())), 0., c.blue);
     }
-    let x = r.left() + 10. + depth as f32 * 16.;
+    let x = r.left()
+        + 8.
+        + if depth > 0 {
+            14. + depth as f32 * 12.
+        } else {
+            0.
+        };
     let y = r.center().y;
     if depth != 0 {
         p.line(
-            vec![pos2(x - 11., r.top()), pos2(x - 11., y), pos2(x - 3., y)],
+            vec![pos2(x - 14., r.top()), pos2(x - 14., y), pos2(x - 5., y)],
             Stroke::new(1.0_f32, c.line),
         );
     }
-    glyph(ui, glyph_name, 15.).paint_at(
+    glyph(ui, glyph_name, 14.).tint(c.muted).paint_at(
         ui,
-        Rect::from_center_size(pos2(x + 7., y), Vec2::splat(15.)),
+        Rect::from_center_size(pos2(x + 7., y), Vec2::splat(14.)),
     );
     let right = r.right() - if dot.is_some() { 22. } else { 9. };
     if let Some(color) = dot {
-        p.circle_filled(pos2(r.right() - 10., y), 3., color);
+        p.circle_filled(pos2(r.right() - 12.5, y), 3.5, color);
     }
     let label = p.text(
         pos2(right, y),
         Align2::RIGHT_CENTER,
         tag,
-        FontId::proportional(10.),
+        FontId::monospace(11.),
         c.muted,
     );
-    row_text(
-        ui,
-        Rect::from_min_max(pos2(x + 15., r.top()), pos2(label.left() - 3., r.bottom())),
-        name,
-        c.ink,
-        false,
-    );
+    let font = if glyph_name == "device" {
+        semibold(13.)
+    } else {
+        FontId::proportional(13.)
+    };
+    let start = x + 19.;
+    let end = label.left() - 5. - if passive { 24. } else { 0. };
+    let galley = p.layout_no_wrap(name.into(), font, c.ink);
+    let badge_x = (start + galley.size().x).min(end) + 5.;
+    let pos = pos2(start, y - galley.size().y / 2.);
+    p.with_clip_rect(Rect::from_min_max(
+        pos2(start, r.top()),
+        pos2(end, r.bottom()),
+    ))
+    .galley(pos, galley, c.ink);
+    if passive {
+        let badge = Rect::from_center_size(pos2(badge_x + 9.5, y), vec2(19., 15.));
+        p.rect_filled(badge, 3., if selected { c.paper } else { c.sel });
+        glyph(ui, "passive", 13.)
+            .tint(c.blue)
+            .paint_at(ui, badge.shrink2(vec2(3., 1.)));
+    }
     response.on_hover_text(name)
 }
 fn field(ui: &mut Ui, label: &str, value: &mut String) {
@@ -929,19 +1157,70 @@ fn field(ui: &mut Ui, label: &str, value: &mut String) {
         ui.text_edit_singleline(value);
     });
 }
-fn rates(ui: &mut Ui, n: &mut Layer) {
+fn rate_picker(ui: &mut Ui, label: &str, value: &mut u32, presets: &[u32]) {
     ui.horizontal(|ui| {
-        ui.label(if n.kind == Uart {
-            "Baud rate · 8N1"
+        ui.add_sized([122., 29.], Label::new(label).halign(Align::Min));
+        ui.spacing_mut().item_spacing.x = 0.;
+        let input = numeric(ui, label, value, 1..=100_000_000, 133.);
+        ui.spacing_mut().button_padding.x = 6.;
+        let button = ui
+            .add_sized([29., 29.], Button::image(glyph(ui, "collapse", 16.)))
+            .on_hover_text("Choose a preset");
+        let bounds = input.rect.union(button.rect);
+        Popup::menu(&button)
+            .anchor(bounds)
+            .width(bounds.width())
+            .frame(Frame::popup(ui.style()).inner_margin(4))
+            .show(|ui| {
+                ui.set_width(bounds.width() - 10.);
+                ui.spacing_mut().item_spacing.y = 0.;
+                let height = ui.spacing().interact_size.y;
+                let mut list = ScrollArea::vertical()
+                    .max_height(8. * height)
+                    .auto_shrink([false, true]);
+                if button.clicked() {
+                    let current = presets.partition_point(|rate| *rate < *value);
+                    list = list.vertical_scroll_offset(current.saturating_sub(3) as f32 * height);
+                }
+                list.show(ui, |ui| {
+                    for &rate in presets {
+                        if ui
+                            .selectable_value(
+                                value,
+                                rate,
+                                RichText::new(rate.to_string()).monospace(),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                    }
+                });
+            });
+    });
+}
+fn rates(ui: &mut Ui, n: &mut Layer) {
+    const BAUD: &[u32] = &[
+        300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 38400, 57600, 115200, 230400,
+        460800, 500000, 576000, 921600, 1_000_000, 1_500_000, 2_000_000, 3_000_000, 4_000_000,
+    ];
+    const CAN: &[u32] = &[
+        10_000, 20_000, 33_333, 50_000, 83_333, 100_000, 125_000, 250_000, 500_000, 800_000,
+        1_000_000,
+    ];
+    const FD: &[u32] = &[
+        500_000, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 8_000_000, 10_000_000,
+    ];
+    ui.push_id(&n.id, |ui| {
+        if n.kind == Uart {
+            rate_picker(ui, "Baud rate · 8N1", &mut n.rate, BAUD);
         } else {
-            "Bit rate"
-        });
-        ui.add(DragValue::new(&mut n.rate).range(1..=100000000));
-        if n.kind == Can && !n.device.starts_with("j2534:") {
-            ui.checkbox(&mut n.fd, "CAN FD");
-            if n.fd {
-                ui.label("Data rate");
-                ui.add(DragValue::new(&mut n.data_rate).range(1..=100000000));
+            rate_picker(ui, "Bit rate (bit/s)", &mut n.rate, CAN);
+            if !n.device.starts_with("j2534:") {
+                ui.checkbox(&mut n.fd, "CAN FD");
+                if n.fd {
+                    rate_picker(ui, "Data rate (bit/s)", &mut n.data_rate, FD);
+                }
             }
         }
     });
