@@ -6,6 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Commtool</title>
 <style>/*STYLE*/
+/*VIEW_STYLE*/
 /*TERMINAL_STYLE*/</style>
 </head>
 <body>
@@ -36,7 +37,9 @@
   <div class="side" id="cttree"></div>
   <div class="main">
    <div class="heading flex" id="cthead"></div>
+   <div id="ctviewfilter" hidden></div>
    <div class="log-view">
+    <aside id="ctquick" aria-label="Quick Filter" hidden></aside>
     <div class="log" id="ctlog" aria-label="Time-ordered traffic" tabindex="0"></div>
     <div id="ctterminal" tabindex="0" aria-label="Serial terminal" hidden></div>
     <button type="button" id="ctlatest" data-do="latest" title="Jump to latest and resume autoscroll" aria-label="Jump to latest and resume autoscroll" aria-controls="ctlog" hidden></button>
@@ -57,5 +60,6 @@
 <script>const icons=/*ICONS*/;
 const providers=/*FORMATS*/;
 /*SCRIPT*/
+/*VIEW_SCRIPT*/
 /*TERMINAL_SCRIPT*/</script>
 </body></html>

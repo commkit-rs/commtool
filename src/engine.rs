@@ -289,9 +289,8 @@ impl Engine {
         }
         Ok(())
     }
-    fn analyze_rows(&self, mut page: Value) -> Value {
-        let obd: Vec<_> = self
-            .ws
+    pub(crate) fn analyze_rows(ws: &Workspace, mut page: Value) -> Value {
+        let obd: Vec<_> = ws
             .nodes
             .iter()
             .filter(|n| n.kind == Kind::Obd)
@@ -501,11 +500,14 @@ impl Engine {
             }
             "trace_page" => {
                 let ids = serde_json::from_value(a["layers"].clone()).map_err(|e| e.to_string())?;
-                Ok(self.analyze_rows(self.trace.page(
-                    ids,
-                    a["start"].as_u64().map(|s| s as usize),
-                    a["limit"].as_u64().unwrap_or(128) as usize,
-                )))
+                Ok(Self::analyze_rows(
+                    &self.ws,
+                    self.trace.page(
+                        ids,
+                        a["start"].as_u64().map(|s| s as usize),
+                        a["limit"].as_u64().unwrap_or(128) as usize,
+                    ),
+                ))
             }
             "trace_read" | "receive" => {
                 let receive = method == "receive";
@@ -543,7 +545,8 @@ impl Engine {
                     .transpose()?;
                 let prefix = hex(&bytes(a["prefix"].as_str().unwrap_or(""))?);
                 let request = a["request"].as_u64();
-                Ok(self.analyze_rows(
+                Ok(Self::analyze_rows(
+                    &self.ws,
                     self.trace.read(
                         a["after"]
                             .as_u64()
@@ -560,9 +563,10 @@ impl Engine {
                     ),
                 ))
             }
-            "trace_inspect" => {
-                Ok(self.analyze_rows(self.trace.inspect(a["seq"].as_u64().ok_or("Missing seq")?)))
-            }
+            "trace_inspect" => Ok(Self::analyze_rows(
+                &self.ws,
+                self.trace.inspect(a["seq"].as_u64().ok_or("Missing seq")?),
+            )),
             _ => Err("Unknown operation".into()),
         }
     }
@@ -686,6 +690,31 @@ impl Client {
             }))
             .map_err(|_| "Session closed")?;
         rx.recv().map_err(|_| "Session closed")?
+    }
+    // Copy block handles in a single worker turn. Sorting, matching and formatting
+    // run on the desktop dispatcher so a long search cannot delay physical I/O.
+    #[cfg(feature = "desktop")]
+    pub fn view_snapshot(
+        &self,
+        revision: Option<u64>,
+        cached: Option<u64>,
+        sync: bool,
+    ) -> Result<(Value, crate::trace::Capture, Option<Workspace>)> {
+        self.execute(move |e| {
+            let mut state = if sync {
+                let mut state = e.state(revision);
+                state["timestamp_us"] = json!(e.trace.timestamp_us());
+                state
+            } else {
+                json!({"revision":e.revision,"latest":e.trace.seq()})
+            };
+            state["lost"] = json!(e.trace.capture.lost);
+            Ok((
+                state,
+                e.trace.capture.clone(),
+                (cached != Some(e.revision)).then(|| e.ws.clone()),
+            ))
+        })
     }
     #[cfg(feature = "desktop")]
     pub fn snapshot(&self, revision: u64) -> Result<(Workspace, crate::trace::Capture)> {

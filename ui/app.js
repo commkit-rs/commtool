@@ -28,6 +28,8 @@ const opt = (key, label, current) =>
   '<option value="' + esc(key) + '" ' + (key === current ? 'selected' : '') + '>' + esc(label) + '</option>';
 const num = 'type="number" min="1" max="3600000" step="1"';
 const catalogs = {};
+let groupCatalog;
+const pgnNames = () => groupCatalog ??= rpc('j1939_groups').then(groups => new Map(groups));
 const standards = { UDS: 'ISO 14229-1', KWP2000: 'ISO 14230-3', 'OBD-II': 'SAE J1979', J1939: 'SAE J1939-73' };
 const protocols = Object.keys(standards);
 const isJ1939 = (n) => n?.type === 'J1939' || n?.type === 'J1939-TP';
@@ -244,6 +246,7 @@ async function changeFile(action, extension) {
       drafts = Object.create(null);
       history = Object.create(null);
       termHistory.clear();
+      viewFilter.clear();
       tab = 'send';
       selection = action === 'load_log' ? allTraffic.id : '';
     }
@@ -307,7 +310,7 @@ function updateBuffer(update) {
   setText(el('bufferusage'), usage);
 }
 function counts() {
-  setText(q('count'), selection === allTraffic.id ? '' : total.toLocaleString() + ' in view');
+  setText(q('count'), viewFilter.count());
   jumpToLatest.hidden = following || atBottom();
 }
 // Large buffers exceed the WebView's maximum layout height. Compress just
@@ -347,14 +350,19 @@ async function fetchPage() {
   const limit = Math.min(256, Math.max(96, Math.ceil(box.clientHeight / rowHeight) + 80));
   const from = tail ? null : Math.max(0, firstVisible() - 40);
   try {
-    const page = await rpc('trace_page', { layers: sources(), start: from, limit });
+    const anchor = viewFilter.jump();
+    const page = await rpc(viewFilter.query() || anchor ? 'view_page' : 'trace_page',
+      { ...viewFilter.args(), start: from, limit, anchor });
     if (g !== generation || tail !== following || holdingPage()) return;
-    if (!tail && Math.abs(Math.max(0, firstVisible() - 40) - from) > 24) {
+    if (page.revision !== undefined && page.revision !== revision) { requestPage(); return; }
+    if (!tail && !anchor && Math.abs(Math.max(0, firstVisible() - 40) - from) > 24) {
       requestPage();
       return;
     }
-    const first = firstVisible();
-    const inPage = first >= start && first < start + rows.length;
+    viewFilter.consumed();
+    viewFilter.update(page, page);
+    const first = anchor ? Math.max(0, Math.min(page.total - 1, page.before) - 3) : firstVisible();
+    const inPage = !anchor && first >= start && first < start + rows.length;
     const offset = inPage ? box.scrollTop - spacerHeight(start) - (first - start) * rowHeight : 0;
     rows = page.events;
     start = page.start;
@@ -405,7 +413,7 @@ async function sync() {
   try {
     const g = generation,
       anchor = rows[0]?.seq;
-    const update = await rpc('sync', { revision, layers: sources(), anchor });
+    const update = await rpc(viewFilter.query() ? 'view_sync' : 'sync', { ...viewFilter.args(), anchor });
     if (update.revision < revision) return;
     state(update);
     q('clock').textContent = stamp(update.timestamp_us);
@@ -415,6 +423,8 @@ async function sync() {
     }
     if (holdingPage() || !selection || g !== generation || update.latest < pageSeq || anchor !== rows[0]?.seq) return;
     const view = update.view;
+    viewFilter.update(view, update);
+    if (viewFilter.query()) counts();
     if (lost !== update.lost) {
       lost = update.lost;
       if (!following && anchor) {
@@ -424,7 +434,7 @@ async function sync() {
         log(false, Math.max(0, box.scrollTop - shift));
       }
       requestPage();
-    } else if (following && view.last > pageSeq) requestPage();
+    } else if ((!rows.length && view.total) || (following && (view.last > pageSeq || total !== view.total))) requestPage();
     else if (!following && total !== view.total) {
       total = view.total;
       const bottom = box.querySelector('tbody > .spacer:last-child td');
@@ -619,6 +629,15 @@ function heading() {
     );
 }
 const sources = () => selected().sources || [selection];
+const viewNodes = n => n === allTraffic ? ws.nodes : n.sources ? n.sources.map(node).filter(Boolean) : [n];
+function mixedID(n) {
+  const nodes = viewNodes(n);
+  return [
+    nodes.some(x => x.type === 'CAN') && 'CAN ID',
+    nodes.some(x => isDiagnostic(x) && !isJ1939(x)) && 'SID',
+    nodes.some(isJ1939) && 'PGN',
+  ].filter(Boolean).join(' / ') || 'ID';
+}
 const nrcNames = {
   0x10: 'GeneralReject',
   0x11: 'ServiceNotSupported',
@@ -789,7 +808,7 @@ function columnLabels(n) {
     time: 'Time',
     dir: 'Dir',
     ...(n.sources
-      ? { layer: 'Layer', id: 'ID / SID / PGN' }
+      ? { layer: 'Layer', id: mixedID(n) }
       : n.type === 'CAN'
         ? { id: 'CAN ID' }
         : n.type === 'OBD-II'
@@ -983,7 +1002,7 @@ function log(follow = false, scrollY = box.scrollTop) {
       '" tabindex="0" aria-expanded="' +
       open +
       '" class="' +
-      (open ? 'expanded' : '') +
+      (open ? 'expanded' : '') + (viewFilter.neighbor(e.seq) ? ' vf-neighbor' : '') +
       '"><td class="gutter"><span class="chev">' +
       arrows[+open] +
       '</span></td>';
@@ -1041,7 +1060,7 @@ function log(follow = false, scrollY = box.scrollTop) {
     '</tbody></table>' +
     (events.length
       ? ''
-      : '<div class="edit small">' + esc(connection(n)?.error || 'No captured traffic.') + '</div>');
+      : '<div class="edit small">' + esc(connection(n)?.error || (viewFilter.query() ? 'No matches. Edit the display filter or choose Show all.' : 'No captured traffic.')) + '</div>');
   box.scrollTop = follow ? box.scrollHeight : y;
   box.scrollLeft = x;
   counts();
@@ -1213,7 +1232,7 @@ function editor() {
     list.id = 'pg-names';
     document.body.append(list);
     attempt(async () => {
-      const groups = await rpc('j1939_groups');
+      const groups = await pgnNames();
       for (const [pgn, name] of groups) list.append(new Option(name, pgn));
     });
   }
@@ -1282,6 +1301,7 @@ function render() {
   expanded = null;
   following = true;
   const terminal = selected().type === 'Terminal';
+  viewFilter.render();
   box.hidden = terminal;
   q('terminal').hidden = !terminal;
   if (terminal) {
@@ -2207,7 +2227,7 @@ r.addEventListener('dblclick', (e) => {
 r.addEventListener('input', (e) => {
   const id = e.target.id,
     val = e.target.value;
-  if (modal || id === 'termLine') return;
+  if (modal || id === 'termLine' || e.target.closest('#ctviewfilter,#ctquick')) return;
   const d = draft();
   if (id === 'rawdata' || id === 'canid' || id === 'pgn') {
     d[{ rawdata: 'data', canid: 'can', pgn: 'pgn' }[id]] = val;
@@ -2262,6 +2282,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (selected().type === 'Terminal' && terminalKey(e)) return;
+  if (viewFilter.keydown(e)) return;
   const key = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && ['s', 'o'].includes(key)) {
     e.preventDefault();

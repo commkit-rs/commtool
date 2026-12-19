@@ -10,6 +10,7 @@ use tao::{
 use wry::WebViewBuilder;
 
 mod update;
+mod view;
 
 fn html() -> String {
     macro_rules! icons {
@@ -35,6 +36,8 @@ fn html() -> String {
     );
     let page = include_str!("../ui/index.html")
         .replace("/*STYLE*/", include_str!("../ui/app.css"))
+        .replace("/*VIEW_STYLE*/", include_str!("../ui/view.css"))
+        .replace("/*VIEW_SCRIPT*/", include_str!("../ui/view.js"))
         .replace("/*TERMINAL_STYLE*/", include_str!("../ui/terminal.css"))
         .replace("/*TERMINAL_SCRIPT*/", include_str!("../ui/terminal.js"))
         .replace("/*ICONS*/", &icons.to_string())
@@ -334,6 +337,7 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
     let worker = client.clone();
     let sessions = ipc.clone();
     thread::spawn(move || {
+        let mut log = view::LogView::default();
         for (window_id, raw) in rx {
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
                 continue;
@@ -354,6 +358,14 @@ pub fn run(client: Client, listen: Option<String>) -> Result<()> {
             }
             if method == "monitor_open" {
                 let _ = proxy.send_event(UiEvent::Open(value));
+                continue;
+            }
+            if matches!(method, "view_sync" | "view_page" | "view_values") {
+                let result = match log.call(&worker, method, &value["args"]) {
+                    Ok(v) => json!({"id":value["id"],"value":v}),
+                    Err(e) => json!({"id":value["id"],"error":e}),
+                };
+                let _ = proxy.send_event(UiEvent::Reply(window_id, result));
                 continue;
             }
             let background = matches!(

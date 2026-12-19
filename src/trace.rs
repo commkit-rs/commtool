@@ -94,7 +94,7 @@ impl Capture {
             .back()
             .map_or(0, |tail| (self.blocks.len() - 1) * BLOCK + tail.len())
     }
-    fn get(&self, i: usize) -> Option<&Event> {
+    pub(crate) fn get(&self, i: usize) -> Option<&Event> {
         self.blocks.get(i / BLOCK)?.get(i % BLOCK)
     }
     pub fn iter(&self) -> impl Iterator<Item = &Event> {
