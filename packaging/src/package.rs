@@ -167,6 +167,13 @@ fn linux(sh: &Shell) -> Result<()> {
     );
     let url = "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh";
     cmd!(sh, "curl -fsSL --retry 3 -o {gtk} {url}").run()?;
+    // The GTK plugin writes an unconditional AppRun hook. Let our launcher
+    // source it only when using the bundled desktop stack.
+    let plugin = sh.read_file(&gtk)?;
+    sh.write_file(
+        &gtk,
+        format!("{plugin}\nmv \"$APPDIR/apprun-hooks/linuxdeploy-plugin-gtk.sh\" \"$APPDIR/gtk-settings.sh\"\n"),
+    )?;
     cmd!(sh, "chmod +x {deploy} {gtk}").run()?;
 
     let app = tools.join("AppDir");
@@ -182,10 +189,11 @@ fn linux(sh: &Shell) -> Result<()> {
     }
     let lib = sh.create_dir(app.join("usr/lib/x86_64-linux-gnu"))?;
     cmd!(sh, "cp -a {webkit} {lib}").run()?;
-    sh.write_file(
-        app.join("apprun-hooks/webkit.sh"),
-        "export WEBKIT_EXEC_PATH=\"$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1\"\n\
-         export WEBKIT_INJECTED_BUNDLE_PATH=\"$WEBKIT_EXEC_PATH/injected-bundle\"\n",
+    sh.create_dir(app.join("usr/lib/gio/modules"))?;
+    sh.create_dir(app.join("apprun-hooks"))?;
+    sh.copy_file(
+        "packaging/linux/runtime.sh",
+        app.join("apprun-hooks/runtime.sh"),
     )?;
 
     let image = env::current_dir()?.join("target/dist/Commtool-Linux-x86_64.AppImage");
