@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "commtool"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "commkit",
  "commkit-diag-iso-14229-1",

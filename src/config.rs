@@ -295,7 +295,8 @@ impl Workspace {
                     if addr.is_empty()
                         || !matches!(
                             (provider, l.kind),
-                            ("uart", Uart) | ("socketcan" | "peak-can" | "j2534" | "log", Can)
+                            ("uart", Uart)
+                                | ("socketcan" | "maccan" | "peak-can" | "j2534" | "log", Can)
                         )
                     {
                         return Err("Incompatible interface provider".into());
