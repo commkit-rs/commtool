@@ -296,7 +296,10 @@ impl Workspace {
                         || !matches!(
                             (provider, l.kind),
                             ("uart", Uart)
-                                | ("socketcan" | "maccan" | "peak-can" | "j2534" | "log", Can)
+                                | (
+                                    "socketcan" | "peak-macos" | "peak-can" | "j2534" | "log",
+                                    Can
+                                )
                         )
                     {
                         return Err("Incompatible interface provider".into());

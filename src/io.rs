@@ -121,7 +121,7 @@ impl<T: TrackedCan + CanFilterBackend> CanPort for T {
     }
 }
 #[cfg(target_os = "macos")]
-impl CanPort for commkit_hal_desktop::maccan::CanLink {
+impl CanPort for commkit_hal_desktop::peak_macos::CanLink {
     fn tracked(&mut self) -> Option<&mut dyn TrackedCan> {
         None
     }
@@ -256,11 +256,11 @@ impl Port {
             return Err("Use 64-bit Commtool for PCAN-Basic".into());
         }
         #[cfg(target_os = "macos")]
-        if l.device.starts_with("maccan:") {
-            let mut link = commkit_hal_desktop::maccan::CanLink::from_id(&l.device)
+        if l.device.starts_with("peak-macos:") {
+            let mut link = commkit_hal_desktop::peak_macos::CanLink::from_id(&l.device)
                 .map_err(|e| e.to_string())?;
             link.open(&can_config(l))
-                .map_err(|e| format!("MacCAN open: {e:?}"))?;
+                .map_err(|e| format!("PEAK macOS open: {e:?}"))?;
             return Ok(Self::Can(Box::new(link)));
         }
         #[cfg(target_os = "linux")]

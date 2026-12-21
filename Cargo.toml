@@ -60,3 +60,7 @@ resvg = { version = "0.45", default-features = false, optional = true }
 [target.'cfg(windows)'.build-dependencies]
 ico = { version = "0.4", optional = true }
 winresource = { version = "0.1", default-features = false, optional = true }
+
+# Use the native peak-macos provider until it is published.
+[patch.crates-io]
+commkit-hal-desktop = { path = "../commkit-hal-desktop" }
