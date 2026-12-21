@@ -4,7 +4,7 @@ use crate::{
     config::{Kind, Layer, Workspace, can_id},
     engine::TxReceipt,
     filters::Bank,
-    io::{Fault, Packet, Port},
+    io::{Fault, Packet, Port, Submission},
     monitor::Monitor,
     trace::Trace,
 };
@@ -426,7 +426,9 @@ impl Bus {
     }
     fn start_recovery(&mut self, reason: String, trace: &mut Trace) {
         self.fault(reason.clone(), trace);
-        if let Some(Port::Can(link)) = &mut self.port {
+        if let Some(Port::Can(port)) = &mut self.port
+            && let Some(link) = port.tracked()
+        {
             link.abort_tracked();
         }
         self.flight = None;
@@ -492,7 +494,8 @@ impl Bus {
             port.done()
         } else {
             match port.send(&t.packet) {
-                Ok(()) => {
+                Ok(Submission::Complete) => Ok(true),
+                Ok(Submission::Pending) => {
                     t.submitted = true;
                     self.flight = Some(t);
                     return Ok(true);
@@ -511,7 +514,8 @@ impl Bus {
                     let _ = receipt.send(Err(fault.message()));
                 }
                 if t.submitted
-                    && let Port::Can(link) = port
+                    && let Port::Can(port) = port
+                    && let Some(link) = port.tracked()
                 {
                     link.abort_tracked();
                 }
@@ -545,8 +549,8 @@ impl Bus {
                 monitor.observe(f, "TX", time);
             }
         }
-        // Hardware echoes are consumed by TrackedCan. A passive tap still needs
-        // the local half of the conversation, exactly once and only after confirmation.
+        // TrackedCan consumes hardware echoes. Deliver the local half of the
+        // conversation to passive taps exactly once after driver completion.
         if let (Packet::Frame(f), Some(bank)) = (&t.packet, &self.filters) {
             for (ch, wanted) in self.channels.iter_mut().zip(bank.recipients(f)) {
                 if wanted && ch.passive {

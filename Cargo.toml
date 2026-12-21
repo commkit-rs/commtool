@@ -20,7 +20,7 @@ desktop = [
 
 [dependencies]
 commkit = "0.3.0"
-commkit-hal-desktop = "0.3.0"
+commkit-hal-desktop = "0.3.1"
 commkit-link-can = "0.3.0"
 commkit-link-uart = "0.3.0"
 commkit-tp-cobs = "0.3.0"

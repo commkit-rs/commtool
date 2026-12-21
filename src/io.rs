@@ -6,9 +6,9 @@ use commkit::ByteTransfer;
 use commkit_hal_desktop::{
     DeviceDescriptor, DeviceManager, InterfaceKind, InterfaceLease, UartDevice,
 };
-#[cfg(any(windows, target_os = "linux"))]
-use commkit_link_can::CanDataLink;
-use commkit_link_can::{CanBusConfig, CanError, CanFrame, TrackedCan};
+use commkit_link_can::{
+    CanBusConfig, CanDataLink, CanError, CanFilterBackend, CanFrame, TrackedCan,
+};
 use commkit_link_uart::{TrackedUart, UartConfig, UartError, UartPacket};
 use serde_json::{Value, json};
 
@@ -39,12 +39,12 @@ pub fn discover(grouped: bool) -> Value {
         if grouped {
             devices.push(describe(&DeviceDescriptor::from(&item)));
         } else {
-            let kind = match item.kind() {
-                InterfaceKind::Uart => "UART",
-                InterfaceKind::Can { .. } => "CAN",
+            let (kind, fd) = match item.kind() {
+                InterfaceKind::Uart => ("UART", false),
+                InterfaceKind::Can { fd_capable } => ("CAN", fd_capable),
                 _ => continue,
             };
-            devices.push(json!({"id":item.id(),"type":kind,"label":item.to_string()}));
+            devices.push(json!({"id":item.id(),"type":kind,"label":item.to_string(),"fd":fd}));
         }
     }
     for e in info.errors {
@@ -111,8 +111,21 @@ impl Packet {
         }
     }
 }
-pub trait CanPort: TrackedCan + commkit_link_can::CanFilterBackend {}
-impl<T: TrackedCan + commkit_link_can::CanFilterBackend> CanPort for T {}
+pub trait CanPort: CanDataLink + CanFilterBackend {
+    fn tracked(&mut self) -> Option<&mut dyn TrackedCan>;
+}
+#[cfg(not(target_os = "macos"))]
+impl<T: TrackedCan + CanFilterBackend> CanPort for T {
+    fn tracked(&mut self) -> Option<&mut dyn TrackedCan> {
+        Some(self)
+    }
+}
+#[cfg(target_os = "macos")]
+impl CanPort for commkit_hal_desktop::maccan::CanLink {
+    fn tracked(&mut self) -> Option<&mut dyn TrackedCan> {
+        None
+    }
+}
 pub const UART_CAPACITY: usize = 4128;
 const _: () = assert!(commkit_tp_cobs::max_encoded_len(4095).unwrap() < UART_CAPACITY);
 
@@ -146,10 +159,14 @@ impl Fault {
 type IoResult<T> = std::result::Result<T, Fault>;
 
 pub enum Port {
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // No native CAN adapter yet.
     Can(Box<dyn CanPort>),
     Uart(Box<dyn UartPort>),
 }
+pub enum Submission {
+    Complete,
+    Pending,
+}
+
 fn can_config(l: &Layer) -> CanBusConfig {
     CanBusConfig {
         baud_rate: l.rate,
@@ -238,6 +255,14 @@ impl Port {
         if l.device.starts_with("peak-can:") {
             return Err("Use 64-bit Commtool for PCAN-Basic".into());
         }
+        #[cfg(target_os = "macos")]
+        if l.device.starts_with("maccan:") {
+            let mut link = commkit_hal_desktop::maccan::CanLink::from_id(&l.device)
+                .map_err(|e| e.to_string())?;
+            link.open(&can_config(l))
+                .map_err(|e| format!("MacCAN open: {e:?}"))?;
+            return Ok(Self::Can(Box::new(link)));
+        }
         #[cfg(target_os = "linux")]
         if let Some(name) = l.device.strip_prefix("socketcan:") {
             let mut link = commkit_hal_desktop::socketcan::CanLink::from_name(name)
@@ -248,20 +273,30 @@ impl Port {
         }
         Err("Unsupported CAN provider on this OS".into())
     }
-    pub fn send(&mut self, p: &Packet) -> IoResult<()> {
+    pub fn send(&mut self, p: &Packet) -> IoResult<Submission> {
         match (self, p) {
             (Self::Can(c), Packet::Frame(f)) => {
-                c.send_tracked(f).map_err(|e| Fault::Can("send", e))
+                if let Some(link) = c.tracked() {
+                    link.send_tracked(f).map(|()| Submission::Pending)
+                } else {
+                    // PCBUSB's synchronous USB write is its only completion signal.
+                    c.send(f).map(|()| Submission::Complete)
+                }
+                .map_err(|e| Fault::Can("send", e))
             }
             (Self::Uart(u), Packet::Bytes(b)) => u
                 .send(&UartPacket::new(b).map_err(|_| Fault::Other("UART packet too long".into()))?)
+                .map(|()| Submission::Pending)
                 .map_err(|e| u.fault(e)),
             _ => Err(Fault::Other("Wrong link type".into())),
         }
     }
     pub fn done(&mut self) -> IoResult<bool> {
         match self {
-            Self::Can(c) => c.poll_tx().map_err(|e| Fault::Can("confirmation", e)),
+            Self::Can(c) => c
+                .tracked()
+                .map_or(Ok(true), |link| link.poll_tx())
+                .map_err(|e| Fault::Can("confirmation", e)),
             Self::Uart(u) => u.poll_tx().map_err(|e| u.fault(e)),
         }
     }
