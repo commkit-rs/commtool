@@ -606,7 +606,9 @@ dependencies = [
 
 [[package]]
 name = "commkit-hal-desktop"
-version = "0.3.1"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed3d32fe9a411b3e5b9afab1a990b1f97109ac66c67155ddac6539de21a4f6a5"
 dependencies = [
  "commkit",
  "commkit-link-can",
